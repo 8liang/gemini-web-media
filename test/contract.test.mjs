@@ -1,0 +1,214 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  GEMINI_URL,
+  DEFAULT_TIMEOUTS_SEC,
+  VALID_TARGETS,
+  VALID_BACKENDS,
+  VALID_STATUSES,
+  ACCOUNT_NAME_RE,
+  DEFAULT_DOWNLOAD_POLL_MS,
+  CHROME_CANDIDATE_PATHS,
+  LOCATORS,
+} from '../scripts/lib/constants.mjs';
+import {
+  parseCliArgs,
+  resolvePromptInput,
+  resolveOutputPaths,
+  buildResult,
+  buildAuthListResult,
+} from '../scripts/lib/contract.mjs';
+
+test('constants match spec enums, timeouts, and bilingual locators', () => {
+  assert.equal(GEMINI_URL, 'https://gemini.google.com/app');
+  assert.deepEqual(VALID_TARGETS, ['image', 'video', 'music']);
+  assert.deepEqual(VALID_BACKENDS, ['auto', 'playwright', 't3-preview', 'chrome-mcp']);
+  assert.deepEqual(VALID_STATUSES, [
+    'ok',
+    'auth_required',
+    'challenge_required',
+    'quota_exceeded',
+    'policy_refused',
+    'tool_unavailable',
+    'ui_changed',
+    'timeout',
+    'error',
+  ]);
+  assert.deepEqual(DEFAULT_TIMEOUTS_SEC, { image: 180, music: 300, video: 480 });
+  assert.equal(DEFAULT_DOWNLOAD_POLL_MS, 300);
+  assert.ok(ACCOUNT_NAME_RE instanceof RegExp);
+  assert.ok(ACCOUNT_NAME_RE.test('default'));
+  assert.ok(ACCOUNT_NAME_RE.test('work.acct_1-a'));
+  assert.equal(ACCOUNT_NAME_RE.test('../bad'), false);
+  assert.ok(Array.isArray(CHROME_CANDIDATE_PATHS.darwin));
+  assert.ok(Array.isArray(CHROME_CANDIDATE_PATHS.linux));
+  assert.ok(Array.isArray(CHROME_CANDIDATE_PATHS.win32));
+
+  for (const key of [
+    'newChat',
+    'toolsMenuButton',
+    'moreTools',
+    'activeToolChip',
+    'composer',
+    'sendButton',
+    'stopButton',
+    'downloadButton',
+    'signInIndicators',
+    'challengeIndicators',
+    'quotaIndicators',
+    'refusalIndicators',
+    'accountAvatar',
+  ]) {
+    assert.ok(Array.isArray(LOCATORS[key]) && LOCATORS[key].length >= 2, `LOCATORS.${key} should be non-empty array`);
+  }
+
+  assert.ok(LOCATORS.targetTools.image.includes('制作图片'));
+  assert.ok(LOCATORS.targetTools.image.includes('Create image'));
+  assert.ok(LOCATORS.targetTools.video.includes('制作视频'));
+  assert.ok(LOCATORS.targetTools.video.includes('Create video'));
+  assert.ok(LOCATORS.targetTools.music.includes('制作音乐'));
+  assert.ok(LOCATORS.targetTools.music.includes('Create music'));
+});
+
+test('parseCliArgs parses auth, downloads, generate, --flag=value, booleans, and --prompt=-', () => {
+  const login = parseCliArgs(['auth', 'login', '--account', 'work', '--timeout', '300']);
+  assert.deepEqual(login, {
+    command: 'auth',
+    subcommand: 'login',
+    positionals: [],
+    flags: { account: 'work', timeout: '300' },
+  });
+
+  const authUse = parseCliArgs(['auth', 'use', 'personal']);
+  assert.deepEqual(authUse, {
+    command: 'auth',
+    subcommand: 'use',
+    positionals: ['personal'],
+    flags: {},
+  });
+
+  const dlCollect = parseCliArgs(['downloads', 'collect', '--snapshot', '/tmp/s.json', '--min-files', '2']);
+  assert.deepEqual(dlCollect, {
+    command: 'downloads',
+    subcommand: 'collect',
+    positionals: [],
+    flags: { snapshot: '/tmp/s.json', 'min-files': '2' },
+  });
+
+  const gen = parseCliArgs(['generate', '--target=image', '--prompt=--style raw "hi"', '--headed']);
+  assert.equal(gen.command, 'generate');
+  assert.equal(gen.subcommand, undefined);
+  assert.equal(gen.flags.target, 'image');
+  assert.equal(gen.flags.prompt, '--style raw "hi"');
+  assert.equal(gen.flags.headed, true);
+
+  const genWithPositional = parseCliArgs(['generate', 'extra-token', '--target', 'image', '--prompt', '--dash-leading']);
+  assert.equal(genWithPositional.command, 'generate');
+  assert.equal(genWithPositional.subcommand, undefined);
+  assert.deepEqual(genWithPositional.positionals, ['extra-token']);
+  assert.equal(genWithPositional.flags.prompt, '--dash-leading');
+
+  const stdinGen = parseCliArgs(['generate', '--target', 'music', '--prompt', '-']);
+  assert.equal(stdinGen.flags.prompt, '-');
+
+  const shortHelp = parseCliArgs(['-h']);
+  assert.equal(shortHelp.flags.help, true);
+
+  const eqEmpty = parseCliArgs(['generate', '--prompt=']);
+  assert.equal(eqEmpty.flags.prompt, '');
+
+  assert.throws(() => parseCliArgs(['generate', '--prompt']), /missing value/i);
+});
+
+test('resolvePromptInput preserves verbatim text including leading dashes, quotes, newlines, and emoji', async () => {
+  const exact = '  --style cinematic\n"neon rain" 🌧️  ';
+  assert.equal(await resolvePromptInput({ prompt: exact }), exact);
+  assert.equal(
+    await resolvePromptInput({ 'prompt-file': '/tmp/p.txt' }, { readFileSync: () => exact }),
+    exact,
+  );
+  assert.equal(
+    await resolvePromptInput({ prompt: '-' }, { readStdin: async () => exact }),
+    exact,
+  );
+  await assert.rejects(() => resolvePromptInput({ prompt: '' }), /empty/i);
+  await assert.rejects(() => resolvePromptInput({ prompt: '   \n\t ' }), /empty/i);
+  await assert.rejects(() => resolvePromptInput({}), /missing|required|prompt/i);
+  await assert.rejects(() => resolvePromptInput({ prompt: 'a', 'prompt-file': '/tmp/p.txt' }), /mutually exclusive|both/i);
+});
+
+test('resolveOutputPaths handles default dir, explicit outputDir, single output, and multi-file output', () => {
+  const now = new Date(2026, 11, 1, 19, 5, 9);
+  assert.deepEqual(
+    resolveOutputPaths({ target: 'image', filenames: ['gen.png'], now, cwd: '/ws' }),
+    ['/ws/gemini-web-media-output/20261201-190509-image/gen.png'],
+  );
+  assert.deepEqual(
+    resolveOutputPaths({ target: 'image', outputDir: '/custom/dir', filenames: ['a.png', 'b.png'] }),
+    ['/custom/dir/a.png', '/custom/dir/b.png'],
+  );
+  assert.deepEqual(
+    resolveOutputPaths({ target: 'video', output: '/out/clip.mp4', filenames: ['a.mp4'] }),
+    ['/out/clip.mp4'],
+  );
+  assert.deepEqual(
+    resolveOutputPaths({ target: 'image', output: '/out/art.png', filenames: ['a.png', 'b.png'] }),
+    ['/out/art-1.png', '/out/art-2.png'],
+  );
+  assert.throws(
+    () => resolveOutputPaths({ target: 'image', outputDir: '/d', output: '/f.png', filenames: ['a.png'] }),
+    /mutually exclusive|both/i,
+  );
+});
+
+test('buildResult enforces 10-field contract and forbids ok status with empty or zero-byte files', () => {
+  assert.throws(() => buildResult({ status: 'ok', backend: 'playwright', target: 'image', prompt: 'hi', files: [] }), /files/i);
+  assert.throws(
+    () =>
+      buildResult({
+        status: 'ok',
+        backend: 'playwright',
+        target: 'image',
+        prompt: 'hi',
+        files: [{ path: '/tmp/empty.png', filename: 'empty.png', mimeType: 'image/png', sizeBytes: 0 }],
+      }),
+    /0-byte/i,
+  );
+  assert.throws(() => buildResult({ status: 'unknown_status' }), /status/i);
+
+  const okRes = buildResult({
+    status: 'ok',
+    backend: 'playwright',
+    account: 'default',
+    target: 'image',
+    prompt: 'hi',
+    chatUrl: 'https://gemini.google.com/app/abc',
+    files: [{ path: '/tmp/a.png', filename: 'a.png', mimeType: 'image/png', sizeBytes: 123 }],
+    replyText: 'Here is your image.',
+  });
+  assert.equal(okRes.status, 'ok');
+  assert.equal(okRes.actionRequired, null);
+  assert.equal(okRes.error, null);
+
+  const res = buildResult({
+    status: 'auth_required',
+    backend: 'playwright',
+    account: 'default',
+    target: 'image',
+    prompt: 'hi',
+    actionRequired: 'Run auth login',
+  });
+  assert.deepEqual(Object.keys(res).sort(), [
+    'account', 'actionRequired', 'backend', 'chatUrl', 'error', 'files', 'prompt', 'replyText', 'status', 'target',
+  ]);
+
+  const authList = buildAuthListResult({
+    ready: true,
+    chromePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    playwrightInstalled: true,
+    activeAccount: 'default',
+    accounts: [],
+  });
+  assert.equal(authList.ready, true);
+  assert.deepEqual(authList.accounts, []);
+});

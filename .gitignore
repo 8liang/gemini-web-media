@@ -1,0 +1,4 @@
+node_modules/
+gemini-web-media-output/
+.DS_Store
+*.log
