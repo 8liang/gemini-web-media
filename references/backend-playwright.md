@@ -1,0 +1,55 @@
+# Playwright Backend Manual
+
+Local Node.js ESM CLI (`scripts/gemini-web-media.mjs`) driving system-installed Google Chrome via official `playwright` (`channel: 'chrome'`). Always invoke via `node scripts/gemini-web-media.mjs`.
+
+## CLI Commands
+
+### Account Management
+
+```bash
+node scripts/gemini-web-media.mjs auth login [--account <name>] [--label <text>] [--timeout <sec>] [--headed]
+node scripts/gemini-web-media.mjs auth list [--json]
+node scripts/gemini-web-media.mjs auth use <account>
+node scripts/gemini-web-media.mjs auth status [--account <name>] [--headed]
+node scripts/gemini-web-media.mjs auth remove <account> [--yes]
+```
+
+### Media Generation
+
+```bash
+node scripts/gemini-web-media.mjs generate \
+  --target <image|video|music> \
+  (--prompt <text> | --prompt-file <path> | --prompt -) \
+  [--account <name>] [--output-dir <dir>] [--output <file>] \
+  [--timeout <sec>] [--headed] [--backend <auto|playwright>]
+```
+
+- Use `--prompt-file <path>` or `--prompt -` (stdin) for multiline prompts, quotes, or special characters so the shell never alters the verbatim prompt.
+- `--headed` runs Playwright with a visible Chrome window against the same `profileDir` if headless behavior needs visual inspection.
+- Environment overrides: `GEMINI_WEB_MEDIA_HOME` (state home), `GEMINI_CHROME_PATH` (Chrome binary path).
+
+## User-Owned Login Handoff & Account Switching
+
+1. `auth login` acquires the per-account lock and launches **100% stock native Google Chrome** (`--user-data-dir=<profileDir> --no-first-run --no-default-browser-check https://gemini.google.com/app`) with NO Playwright automation flags or CDP debugging flags.
+2. The user signs in manually (password, Passkey, Touch ID, 2FA, or Google account switch) and closes that Chrome window when Gemini loads.
+3. Upon window exit, `auth login` launches Playwright headless with `channel: 'chrome'` and `ignoreDefaultArgs: ['--use-mock-keychain']` so macOS Keychain cookies persist and match stock Chrome, verifies `inspectAuthState`, and updates `config.json`.
+4. To switch accounts, run `node scripts/gemini-web-media.mjs auth use <account>` or pass `--account <name>` directly to `generate`.
+
+## State Directory Layout (`${GEMINI_WEB_MEDIA_HOME:-~/.gemini-web-media}`)
+
+Directory mode `0700` outside git version control:
+
+- `config.json` (`0600`): `activeAccount` and per-account metadata (`label`, `emailHint`, `createdAt`, `lastLoginAt`) — **never stores passwords, cookies, or tokens**.
+- `profiles/<account>/`: Isolated Chrome `userDataDir` per account alias (`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`).
+- `locks/<account>.lock`: Per-account mutex lock preventing concurrent Chrome `SingletonLock` corruption, with stale-PID cleanup.
+- `diagnostics/`: Credential-free accessibility tree snapshots and screenshots captured on `ui_changed` / failure.
+
+## Smoke Test Checklist
+
+Run these manual end-to-end checks on a machine with Google Chrome installed before shipping changes to real accounts:
+
+1. **Unauthenticated `auth_required` handoff:** Run `node scripts/gemini-web-media.mjs generate --target image --prompt "a red apple" --account fresh-smoke` against an unauthenticated profile; verify it returns `status: "auth_required"` with `auth login` handoff instructions and does not fall back to another account or backend.
+2. **Multi-account login & switching:** Run `node scripts/gemini-web-media.mjs auth login --account personal` and `--account work`, verify `auth list --json`, `auth use work`, and `auth status` all report `ready` with distinct `emailHint` values in headless mode (confirming macOS Keychain interoperability).
+3. **`image` target:** Run `node scripts/gemini-web-media.mjs generate --target image --prompt "a minimal blue geometric cube"` and confirm `status: "ok"`, `+` -> `Create image` / `制作图片` selection, and saved PNG/JPG with `sizeBytes > 0`.
+4. **`video` target:** Run `node scripts/gemini-web-media.mjs generate --target video --prompt "a paper boat floating on calm water" --timeout 480` and confirm `status: "ok"`, video download saved with `sizeBytes > 0`, and `chatUrl` populated.
+5. **`music` target:** Run `node scripts/gemini-web-media.mjs generate --target music --prompt "upbeat acoustic guitar loop" --timeout 300` and confirm `status: "ok"`, audio download saved with `sizeBytes > 0`, and `chatUrl` populated.

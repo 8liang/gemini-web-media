@@ -1,0 +1,49 @@
+---
+name: gemini-web-media
+description: Use when an upstream agent or user wants to generate images, videos, or music through the Gemini web app in a real browser, manage user-owned Gemini web accounts, or return downloaded media artifacts to the calling session.
+---
+
+# Gemini Web Media
+
+Generate `image`, `video`, or `music` media through `https://gemini.google.com/app` in a real browser, download native media files, and return structured JSON results.
+
+## Contract
+
+- **Inputs:** `target` (`image` | `video` | `music`), `prompt` (sent verbatim), optional `backend` (`auto` | `playwright` | `t3-preview` | `chrome-mcp`), `account`, `outputDir` / `output`, `timeoutSeconds` (defaults: `image: 180`, `music: 300`, `video: 480`).
+- **Outputs:** JSON object with `status`, `backend`, `account`, `target`, `prompt`, `chatUrl`, `files` (`path`, `filename`, `mimeType`, `sizeBytes`), `replyText`, `actionRequired`, `error`.
+- **Allowed `status` values (exact 9):** `ok`, `auth_required`, `challenge_required`, `quota_exceeded`, `policy_refused`, `tool_unavailable`, `ui_changed`, `timeout`, `error`.
+
+## Backend Routing
+
+1. First inspect local Playwright accounts: `node scripts/gemini-web-media.mjs auth list --json`.
+2. When `backend` is `auto`, route strictly in order `1. playwright -> 2. t3-preview -> 3. chrome-mcp`:
+   - `1. playwright` when Playwright + Chrome are ready and at least one saved account exists
+   - `2. t3-preview` when `preview_*` tools are available in the harness
+   - `3. chrome-mcp` when Chrome MCP tools are available
+   - Fallback to `playwright` (`auth login` handoff) when Playwright + Chrome are ready with zero saved accounts
+3. When `backend` is explicit (`playwright`, `t3-preview`, or `chrome-mcp`), use it strictly and **never silently fall back** if unavailable.
+
+## Non-Negotiable Red Lines
+
+- **Verbatim prompt only:** Pass `prompt` unchanged. Never rewrite, expand, polish, translate, or wrap it.
+- **No plain-text fallback:** Always start a New Chat and pick the target tool via `+` (and `More tools` / `更多工具` if needed). Never fall back to plain chat or model/mode switching.
+- **No script mutation or private RPCs:** Never inject JS, hook `fetch`/`XHR`, spoof `navigator.webdriver`, or replay private endpoints.
+- **User-owned auth:** Never probe `storageState`, export cookies/Keychain secrets, auto-fill passwords, or bypass CAPTCHA/2FA. Return `auth_required` or `challenge_required` for user handoff.
+- **Verified downloads only:** Never return `ok` without at least one downloaded file (`sizeBytes > 0`).
+
+## Anti-Rationalization Table
+
+| Rationalization | Required Action |
+| :--- | :--- |
+| "Prompt is terse / user said make it look great" | Send `prompt` verbatim; upstream caller owns prompt authoring. |
+| "Target tool missing on top-level `+` menu" | Check `More tools` / `更多工具`; if absent or disabled, return `tool_unavailable`. |
+| "Hit login or CAPTCHA / user said hurry" | Stop immediately, keep login visible if open, return `auth_required` or `challenge_required`. |
+| "Need a clearer status like `blocked`" | Emit only the 9 contract `status` values; never invent ad-hoc status names. |
+| "Probe `storageState` or switch model selector" | Follow the canonical UI flow and backend routing rules instead. |
+
+## References
+
+- Canonical 7-step Gemini Web UI flow & zh-CN/en locators: [references/gemini-ui-workflow.md](references/gemini-ui-workflow.md)
+- Playwright CLI & account management: [references/backend-playwright.md](references/backend-playwright.md)
+- T3 Code `preview_*` workflow: [references/backend-t3-preview.md](references/backend-t3-preview.md)
+- Chrome MCP (`chrome-devtools-mcp` / `@playwright/mcp`) workflow: [references/backend-chrome-mcp.md](references/backend-chrome-mcp.md)
