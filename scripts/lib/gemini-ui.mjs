@@ -1,0 +1,1008 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { GEMINI_URL, LOCATORS } from './constants.mjs';
+import { resolveOutputPaths } from './contract.mjs';
+import { inferMimeType } from './download-watcher.mjs';
+
+const MODEL_TURN_SELECTORS = Object.freeze([
+  'model-response',
+  '[data-testid="model-response"]',
+  '[data-test-id="model-response"]',
+  '[data-message-author-role="model"]',
+  'message-content',
+]);
+const CONVERSATION_TURN_SELECTOR =
+  'user-query, model-response, [data-testid="conversation-turn"], [data-test-id="conversation-turn"]';
+const COMPOSER_FALLBACK_SELECTOR =
+  '[role="textbox"][contenteditable="true"], rich-textarea [contenteditable="true"], textarea[aria-label]';
+const MENU_CONTAINER_SELECTOR = '[role="menu"], [role="listbox"], .cdk-overlay-pane';
+const COMPOSER_CONTAINER_SELECTOR =
+  'input-area, .input-area, [class*="composer" i], [class*="input-area" i], [data-testid*="composer" i]';
+
+const DEFAULT_GENERATION_TIMEOUT_MS = 180_000;
+const DEFAULT_POLL_MS = 500;
+const DEFAULT_DOWNLOAD_TIMEOUT_MS = 60_000;
+
+const DEFAULT_FILENAME_BY_TARGET = Object.freeze({
+  image: 'gemini-image.png',
+  video: 'gemini-video.mp4',
+  music: 'gemini-music.m4a',
+});
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function includesAny(haystackLower, needles) {
+  return needles.some((needle) => haystackLower.includes(needle.toLowerCase()));
+}
+
+function isChallengeUrl(url) {
+  const lower = String(url || '').toLowerCase();
+  return lower.includes('/challenge') || lower.includes('google.com/sorry') || lower.includes('recaptcha');
+}
+
+function isGeminiAppUrl(url) {
+  try {
+    const parsed = new URL(String(url || ''));
+    return parsed.hostname.toLowerCase() === 'gemini.google.com';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Pure classifier for Gemini page authentication and anti-bot challenge state.
+ */
+export function classifyPageState(obs) {
+  const url = String(obs?.url || '');
+  const lowerBody = String(obs?.bodyText || '').toLowerCase();
+
+  if (isChallengeUrl(url) || includesAny(lowerBody, LOCATORS.challengeIndicators)) {
+    return 'challenge_required';
+  }
+  if (!isGeminiAppUrl(url)) {
+    return 'auth_required';
+  }
+  if (obs?.hasSignInButton) {
+    return 'auth_required';
+  }
+  if (obs?.hasComposer) {
+    return 'ready';
+  }
+  return 'auth_required';
+}
+
+/**
+ * Pure classifier for the latest Gemini generation turn outcome.
+ * Evaluates refusal indicators before generic quota retry strings and never treats text-only replies as ready.
+ */
+export function classifyResponseOutcome(obs) {
+  if (obs?.isGenerating) {
+    return 'generating';
+  }
+
+  const lowerReply = String(obs?.replyText || '').toLowerCase();
+  if (obs?.hasMedia && obs?.hasDownloadButton) {
+    return 'ready';
+  }
+  if (includesAny(lowerReply, LOCATORS.refusalIndicators)) {
+    return 'policy_refused';
+  }
+  if (includesAny(lowerReply, LOCATORS.quotaIndicators)) {
+    return 'quota_exceeded';
+  }
+  return 'text_only';
+}
+
+/**
+ * Extract an email address or account display hint from a Google account button's `aria-label`.
+ */
+export function parseAccountHint(ariaLabel) {
+  if (typeof ariaLabel !== 'string') {
+    return null;
+  }
+  const trimmed = ariaLabel.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+
+  const emailMatch = trimmed.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
+  if (emailMatch) {
+    return emailMatch[0];
+  }
+
+  const stripped = trimmed
+    .replace(/^(?:Google\s*(?:Account|账号)|账号信息|Account)\s*[:：-]?\s*/i, '')
+    .trim();
+  return stripped.length > 0 ? stripped : null;
+}
+
+/**
+ * Determine whether the Gemini page is at a clean New Chat state with zero existing turns.
+ */
+export function isChatClean(obs) {
+  const turnCount = Number(obs?.turnCount ?? 0);
+  if (!Number.isFinite(turnCount) || turnCount > 0) {
+    return false;
+  }
+  try {
+    const parsed = new URL(String(obs?.url || ''));
+    if (parsed.hostname.toLowerCase() !== 'gemini.google.com') {
+      return false;
+    }
+    return /^\/(?:u\/\d+\/)?app\/?$/i.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+function getElementAt(loc, index) {
+  if (index === 0 && typeof loc.first === 'function') {
+    return loc.first();
+  }
+  if (typeof loc.nth === 'function') {
+    return loc.nth(index);
+  }
+  return loc;
+}
+
+async function safeCount(loc) {
+  if (!loc) return 0;
+  try {
+    if (typeof loc.count === 'function') {
+      return await loc.count();
+    }
+    return (await isVisible(loc)) ? 1 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function isVisible(loc) {
+  if (!loc) return false;
+  try {
+    if (typeof loc.isVisible === 'function') {
+      return Boolean(await loc.isVisible());
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+async function isDisabled(loc) {
+  if (!loc) return false;
+  try {
+    if (typeof loc.isDisabled === 'function' && (await loc.isDisabled())) {
+      return true;
+    }
+    if (typeof loc.isEnabled === 'function' && !(await loc.isEnabled())) {
+      return true;
+    }
+    if (typeof loc.getAttribute === 'function') {
+      const ariaDisabled = await loc.getAttribute('aria-disabled');
+      if (ariaDisabled === 'true') {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+async function readText(loc) {
+  if (!loc) return '';
+  try {
+    if (typeof loc.innerText === 'function') {
+      return String((await loc.innerText()) ?? '');
+    }
+  } catch {
+    // Fall back to textContent when innerText fails.
+  }
+  try {
+    if (typeof loc.textContent === 'function') {
+      return String((await loc.textContent()) ?? '');
+    }
+  } catch {
+    // Ignore read failure.
+  }
+  return '';
+}
+
+async function collectVisibleMatches(loc) {
+  const count = await safeCount(loc);
+  const matches = [];
+  for (let i = 0; i < count; i += 1) {
+    const item = getElementAt(loc, i);
+    if (await isVisible(item)) {
+      matches.push(item);
+    }
+  }
+  return matches;
+}
+
+async function findByRolesAndNames(root, roles, names, opts = {}) {
+  const includeLabel = Boolean(opts.includeLabel);
+  const includePlaceholder = Boolean(opts.includePlaceholder);
+  const includeText = Boolean(opts.includeText);
+  const exactPasses = opts.exactOnly ? [true] : [true, false];
+
+  for (const exact of exactPasses) {
+    for (const name of names) {
+      if (!exact && name.length <= 1) {
+        continue;
+      }
+      if (typeof root.getByRole === 'function') {
+        for (const role of roles) {
+          const matches = await collectVisibleMatches(root.getByRole(role, { name, exact }));
+          if (matches.length > 0) {
+            return { locator: matches[0], matchedLabel: name };
+          }
+        }
+      }
+      if (includeLabel && typeof root.getByLabel === 'function') {
+        const matches = await collectVisibleMatches(root.getByLabel(name, { exact }));
+        if (matches.length > 0) {
+          return { locator: matches[0], matchedLabel: name };
+        }
+      }
+      if (includePlaceholder && typeof root.getByPlaceholder === 'function') {
+        const matches = await collectVisibleMatches(root.getByPlaceholder(name, { exact }));
+        if (matches.length > 0) {
+          return { locator: matches[0], matchedLabel: name };
+        }
+      }
+      if (includeText && typeof root.getByText === 'function') {
+        const matches = await collectVisibleMatches(root.getByText(name, { exact }));
+        if (matches.length > 0) {
+          return { locator: matches[0], matchedLabel: name };
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+async function findComposer(page) {
+  const match = await findByRolesAndNames(page, ['textbox'], LOCATORS.composer, {
+    includeLabel: true,
+    includePlaceholder: true,
+  });
+  if (match) {
+    return match.locator;
+  }
+  if (typeof page.locator === 'function') {
+    const fallback = await collectVisibleMatches(page.locator(COMPOSER_FALLBACK_SELECTOR));
+    if (fallback.length > 0) {
+      return fallback[0];
+    }
+  }
+  return null;
+}
+
+async function readPageBodyText(page) {
+  if (typeof page.locator !== 'function') {
+    return '';
+  }
+  const bodyLoc = page.locator('body');
+  if ((await safeCount(bodyLoc)) === 0) {
+    return '';
+  }
+  return readText(getElementAt(bodyLoc, 0));
+}
+
+async function readAccountHint(page) {
+  const avatarMatch = await findByRolesAndNames(page, ['button', 'link'], LOCATORS.accountAvatar, {
+    includeLabel: true,
+  });
+  if (avatarMatch) {
+    const ariaLabel =
+      typeof avatarMatch.locator.getAttribute === 'function'
+        ? await avatarMatch.locator.getAttribute('aria-label')
+        : null;
+    const hint = parseAccountHint(ariaLabel || (await readText(avatarMatch.locator)));
+    if (hint) {
+      return hint;
+    }
+  }
+
+  if (typeof page.locator === 'function') {
+    const fallback = await collectVisibleMatches(
+      page.locator('[aria-label*="Google Account" i], [aria-label*="Google 账号"]'),
+    );
+    for (const item of fallback) {
+      const ariaLabel = typeof item.getAttribute === 'function' ? await item.getAttribute('aria-label') : null;
+      const hint = parseAccountHint(ariaLabel);
+      if (hint) {
+        return hint;
+      }
+    }
+  }
+
+  return null;
+}
+
+async function probeAuthObservation(page) {
+  const url = typeof page.url === 'function' ? page.url() : '';
+  const bodyText = await readPageBodyText(page);
+  const signInMatch = await findByRolesAndNames(page, ['button', 'link'], LOCATORS.signInIndicators);
+  const composer = await findComposer(page);
+
+  return {
+    url,
+    bodyText,
+    hasSignInButton: Boolean(signInMatch),
+    hasComposer: Boolean(composer),
+  };
+}
+
+/**
+ * Inspect the current Gemini page to determine authentication/challenge readiness and visible account hint.
+ */
+export async function inspectAuthState(page) {
+  let obs = await probeAuthObservation(page);
+  let state = classifyPageState(obs);
+
+  if (
+    typeof page.waitForLoadState === 'function' &&
+    isGeminiAppUrl(obs.url) &&
+    state === 'auth_required' &&
+    !obs.hasSignInButton &&
+    !obs.hasComposer
+  ) {
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      await delay(250);
+      obs = await probeAuthObservation(page);
+      state = classifyPageState(obs);
+      if (state !== 'auth_required' || obs.hasSignInButton) {
+        break;
+      }
+    }
+  }
+
+  const emailHint = state === 'ready' ? await readAccountHint(page) : null;
+  return {
+    state,
+    emailHint,
+    url: obs.url,
+  };
+}
+
+async function countConversationTurns(page) {
+  if (typeof page.locator !== 'function') {
+    return 0;
+  }
+  return safeCount(page.locator(CONVERSATION_TURN_SELECTOR));
+}
+
+/**
+ * Ensure Gemini is on a clean New Chat before selecting a creation tool or entering a prompt.
+ */
+export async function ensureNewChat(page) {
+  const initialClean = isChatClean({
+    url: page.url(),
+    turnCount: await countConversationTurns(page),
+  });
+  if (initialClean) {
+    return;
+  }
+
+  const newChatMatch = await findByRolesAndNames(page, ['button', 'link'], LOCATORS.newChat, {
+    includeLabel: true,
+  });
+  if (newChatMatch && !(await isDisabled(newChatMatch.locator))) {
+    await newChatMatch.locator.click();
+    if (typeof page.waitForTimeout === 'function') {
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        if (isChatClean({ url: page.url(), turnCount: await countConversationTurns(page) })) {
+          return;
+        }
+        await delay(150);
+      }
+    }
+  }
+
+  if (isChatClean({ url: page.url(), turnCount: await countConversationTurns(page) })) {
+    return;
+  }
+
+  await page.goto(GEMINI_URL, { waitUntil: 'domcontentloaded' });
+  if (typeof page.waitForLoadState === 'function') {
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      if (
+        isChatClean({ url: page.url(), turnCount: await countConversationTurns(page) }) &&
+        (await findComposer(page))
+      ) {
+        break;
+      }
+      await delay(150);
+    }
+  }
+
+  const finalClean = isChatClean({
+    url: page.url(),
+    turnCount: await countConversationTurns(page),
+  });
+  if (!finalClean) {
+    throw new Error('Failed to reset Gemini to a clean New Chat state');
+  }
+}
+
+async function findMenuAction(page, names) {
+  const strictMenuRoles = ['menuitem', 'menuitemradio', 'menuitemcheckbox', 'option'];
+  const directMenuMatch = await findByRolesAndNames(page, strictMenuRoles, names, {
+    includeText: false,
+  });
+  if (directMenuMatch) {
+    return directMenuMatch;
+  }
+
+  if (typeof page.locator === 'function') {
+    const containers = await collectVisibleMatches(page.locator(MENU_CONTAINER_SELECTOR));
+    for (const container of containers) {
+      const scopedMatch = await findByRolesAndNames(container, [...strictMenuRoles, 'button'], names, {
+        includeText: true,
+      });
+      if (scopedMatch) {
+        return scopedMatch;
+      }
+    }
+    if (containers.length > 0) {
+      return null;
+    }
+  }
+
+  return findByRolesAndNames(page, ['button'], names, { includeText: true });
+}
+
+async function findActiveToolChip(page, target) {
+  const targetLabels = LOCATORS.targetTools[target] ?? [];
+  const chipLabels = [...targetLabels, '取消选择', 'Deselect', 'Remove tool'];
+  const excludedToolsButtonLabels = new Set(LOCATORS.toolsMenuButton.map((l) => l.toLowerCase()));
+
+  const checkCandidates = async (loc, matchedName) => {
+    const matches = await collectVisibleMatches(loc);
+    for (const item of matches) {
+      const role = typeof item.getAttribute === 'function' ? await item.getAttribute('role') : null;
+      if (role && ['menuitem', 'menuitemradio', 'menuitemcheckbox', 'option'].includes(role)) {
+        continue;
+      }
+      const ariaLabel = typeof item.getAttribute === 'function' ? await item.getAttribute('aria-label') : null;
+      const text = await readText(item);
+      const effectiveLabel = String(ariaLabel || text || matchedName || '').trim().toLowerCase();
+      if (effectiveLabel && excludedToolsButtonLabels.has(effectiveLabel)) {
+        continue;
+      }
+      return true;
+    }
+    return false;
+  };
+
+  let scopes = [page];
+  if (typeof page.locator === 'function') {
+    const composerWrappers = await collectVisibleMatches(page.locator(COMPOSER_CONTAINER_SELECTOR));
+    if (composerWrappers.length > 0) {
+      scopes = composerWrappers;
+    }
+  }
+
+  for (const scope of scopes) {
+    for (const exact of [true, false]) {
+      for (const label of chipLabels) {
+        if (!exact && label.length <= 1) continue;
+        if (typeof scope.getByRole === 'function') {
+          for (const role of ['button', 'status']) {
+            if (await checkCandidates(scope.getByRole(role, { name: label, exact }), label)) {
+              return true;
+            }
+          }
+        }
+        if (typeof scope.getByLabel === 'function') {
+          if (await checkCandidates(scope.getByLabel(label, { exact }), label)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+
+  if (typeof page.locator === 'function') {
+    const chipLoc = page.locator(
+      '[aria-pressed="true"], [data-testid*="tool-chip" i], [data-test-id*="tool-chip" i], [data-testid*="chip" i]',
+    );
+    const matches = await collectVisibleMatches(chipLoc);
+    for (const item of matches) {
+      const ariaLabel = typeof item.getAttribute === 'function' ? await item.getAttribute('aria-label') : null;
+      const combined = `${ariaLabel || ''} ${await readText(item)}`.toLowerCase();
+      if (includesAny(combined, chipLabels)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Open the composer `+` / Tools menu, select the target media creation tool (checking `More tools` if needed),
+ * and verify the active tool chip appears before touching the composer.
+ */
+export async function selectCreationTool(page, target) {
+  const targetNames = LOCATORS.targetTools[target];
+  if (!targetNames) {
+    throw new Error(`Invalid target "${target}"`);
+  }
+
+  const toolsButtonMatch = await findByRolesAndNames(page, ['button'], LOCATORS.toolsMenuButton, {
+    includeLabel: true,
+  });
+  if (!toolsButtonMatch || (await isDisabled(toolsButtonMatch.locator))) {
+    return {
+      ok: false,
+      status: 'ui_changed',
+      error: 'Could not find an enabled Gemini composer tools (+) button.',
+    };
+  }
+
+  await toolsButtonMatch.locator.click();
+
+  let toolMatch = await findMenuAction(page, targetNames);
+
+  if (!toolMatch) {
+    const moreToolsMatch = await findMenuAction(page, LOCATORS.moreTools);
+    if (!moreToolsMatch) {
+      return {
+        ok: false,
+        status: 'tool_unavailable',
+        error: `Creation tool for "${target}" is not present in the Gemini tools menu.`,
+      };
+    }
+    if (await isDisabled(moreToolsMatch.locator)) {
+      return {
+        ok: false,
+        status: 'tool_unavailable',
+        error: `More tools menu is disabled; creation tool for "${target}" is unavailable.`,
+      };
+    }
+
+    await moreToolsMatch.locator.click();
+    toolMatch = await findMenuAction(page, targetNames);
+    if (!toolMatch) {
+      return {
+        ok: false,
+        status: 'tool_unavailable',
+        error: `Creation tool for "${target}" is not present in More tools.`,
+      };
+    }
+  }
+
+  if (await isDisabled(toolMatch.locator)) {
+    return {
+      ok: false,
+      status: 'tool_unavailable',
+      error: `Creation tool "${toolMatch.matchedLabel}" for "${target}" is disabled.`,
+    };
+  }
+
+  await toolMatch.locator.click();
+
+  const chipWaitMs = typeof page.waitForTimeout === 'function' ? 1500 : 0;
+  const deadline = Date.now() + chipWaitMs;
+  while (true) {
+    if (await findActiveToolChip(page, target)) {
+      return { ok: true };
+    }
+    if (Date.now() >= deadline) {
+      break;
+    }
+    await delay(100);
+  }
+
+  return {
+    ok: false,
+    status: 'ui_changed',
+    error: `Clicked "${toolMatch.matchedLabel}" for "${target}", but the active tool chip did not appear in the composer.`,
+  };
+}
+
+/**
+ * Fill the Gemini composer with the exact caller-supplied prompt and submit it without modification.
+ */
+export async function submitVerbatimPrompt(page, prompt) {
+  if (typeof prompt !== 'string' || prompt.trim().length === 0) {
+    throw new Error('Prompt must be a non-empty string');
+  }
+
+  const composer = await findComposer(page);
+  if (!composer) {
+    throw new Error('Gemini prompt composer could not be found');
+  }
+
+  await composer.fill(prompt);
+
+  if (typeof composer.inputValue === 'function') {
+    try {
+      const actualValue = await composer.inputValue();
+      if (actualValue.replace(/\r\n/g, '\n') !== prompt.replace(/\r\n/g, '\n')) {
+        throw new Error('Composer value deviated from verbatim prompt');
+      }
+    } catch (err) {
+      // Contenteditable elements throw on inputValue(); keep non-empty check and rethrow actual mismatch errors.
+      if (err && /deviated from verbatim prompt/i.test(err.message)) {
+        throw err;
+      }
+    }
+  }
+
+  const sendWaitMs = typeof page.waitForTimeout === 'function' ? 1000 : 0;
+  const deadline = Date.now() + sendWaitMs;
+  while (true) {
+    const sendMatch = await findByRolesAndNames(page, ['button'], LOCATORS.sendButton, {
+      includeLabel: true,
+    });
+    if (sendMatch && !(await isDisabled(sendMatch.locator))) {
+      await sendMatch.locator.click();
+      return;
+    }
+    if (Date.now() >= deadline) {
+      break;
+    }
+    await delay(100);
+  }
+
+  if (typeof composer.press === 'function') {
+    await composer.press('Enter');
+    return;
+  }
+
+  throw new Error('Gemini Send button could not be found or enabled');
+}
+
+async function getLatestModelTurn(page) {
+  if (typeof page.locator !== 'function') {
+    return null;
+  }
+  for (const selector of MODEL_TURN_SELECTORS) {
+    const turns = page.locator(selector);
+    const count = await safeCount(turns);
+    if (count > 0) {
+      return typeof turns.last === 'function' ? turns.last() : getElementAt(turns, count - 1);
+    }
+  }
+  return null;
+}
+
+async function filterEnabledButtons(loc) {
+  const matches = await collectVisibleMatches(loc);
+  const enabled = [];
+  for (const btn of matches) {
+    if (!(await isDisabled(btn))) {
+      enabled.push(btn);
+    }
+  }
+  return enabled;
+}
+
+async function findDownloadButtons(page) {
+  const latestTurn = await getLatestModelTurn(page);
+  const scope = latestTurn ?? page;
+
+  const isFullSizeLabel = (l) => l.includes('完整') || l.toLowerCase().includes('full');
+  const fullSizeLabels = LOCATORS.downloadButton.filter(isFullSizeLabel);
+  const genericLabels = LOCATORS.downloadButton.filter((l) => !isFullSizeLabel(l));
+
+  if (typeof scope.getByRole === 'function') {
+    for (const group of [fullSizeLabels, genericLabels]) {
+      if (group.length === 0) continue;
+      const groupRe = new RegExp(group.map(escapeRegExp).join('|'), 'i');
+      const regexMatches = await filterEnabledButtons(scope.getByRole('button', { name: groupRe }));
+      if (regexMatches.length > 0) {
+        return regexMatches;
+      }
+    }
+  }
+
+  for (const label of LOCATORS.downloadButton) {
+    for (const role of ['button', 'link']) {
+      if (typeof scope.getByRole !== 'function') continue;
+      const enabled = await filterEnabledButtons(scope.getByRole(role, { name: label }));
+      if (enabled.length > 0) {
+        return enabled;
+      }
+    }
+  }
+
+  return [];
+}
+
+async function detectGeneratedMedia(page, target, latestTurn) {
+  const scope = latestTurn ?? page;
+  if (typeof scope.locator !== 'function') {
+    return false;
+  }
+
+  let selector;
+  if (target === 'image') {
+    selector = latestTurn
+      ? 'generated-image img, single-image img, img'
+      : 'generated-image img, single-image img, [data-testid*="generated-image"] img, img[alt*="Generated" i], img[alt*="生成"]';
+  } else if (target === 'video') {
+    selector = 'video, [data-testid*="video"] video';
+  } else {
+    selector =
+      'audio, [data-testid*="audio"], [aria-label*="music" i], [aria-label*="audio" i], [aria-label*="音乐"], [aria-label*="音频"], button[aria-label*="Play" i], button[aria-label*="播放"]';
+  }
+
+  const matches = await collectVisibleMatches(scope.locator(selector));
+  return matches.length > 0;
+}
+
+async function observeGenerationState(page, target) {
+  const stopMatch = await findByRolesAndNames(page, ['button'], LOCATORS.stopButton, {
+    includeLabel: true,
+  });
+  const isGenerating = Boolean(stopMatch);
+  const latestTurn = await getLatestModelTurn(page);
+  const replyText = latestTurn ? (await readText(latestTurn)).trim() : '';
+  const hasMedia = await detectGeneratedMedia(page, target, latestTurn);
+  const downloadButtons = await findDownloadButtons(page);
+
+  return {
+    isGenerating,
+    replyText,
+    hasMedia,
+    hasDownloadButton: downloadButtons.length > 0,
+  };
+}
+
+/**
+ * Poll read-only UI state until generated media + download button appear, refusal/quota occurs,
+ * text-only response completes, or timeout expires.
+ */
+export async function waitForGenerationResult(page, opts) {
+  if (!opts || typeof opts !== 'object') {
+    throw new Error('Options object is required');
+  }
+  const { target, timeoutMs = DEFAULT_GENERATION_TIMEOUT_MS, pollMs = DEFAULT_POLL_MS } = opts;
+  if (!LOCATORS.targetTools[target]) {
+    throw new Error(`Invalid target "${target}"`);
+  }
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new Error(`Invalid timeoutMs: ${timeoutMs}`);
+  }
+  if (!Number.isFinite(pollMs) || pollMs <= 0) {
+    throw new Error(`Invalid pollMs: ${pollMs}`);
+  }
+
+  const deadline = Date.now() + timeoutMs;
+  let lastReplyText = '';
+  let textOnlyConfirms = 0;
+
+  while (true) {
+    const obs = await observeGenerationState(page, target);
+    if (obs.replyText) {
+      lastReplyText = obs.replyText;
+    }
+
+    const outcome = classifyResponseOutcome(obs);
+    const chatUrl = typeof page.url === 'function' ? page.url() : '';
+
+    if (outcome === 'ready') {
+      return {
+        status: 'ready',
+        replyText: obs.replyText,
+        chatUrl,
+      };
+    }
+
+    if (outcome === 'policy_refused') {
+      return {
+        status: 'policy_refused',
+        replyText: obs.replyText,
+        chatUrl,
+        error: obs.replyText || 'Gemini refused generation due to safety/content policy.',
+      };
+    }
+
+    if (outcome === 'quota_exceeded') {
+      return {
+        status: 'quota_exceeded',
+        replyText: obs.replyText,
+        chatUrl,
+        error: obs.replyText || 'Gemini quota or rate limit reached.',
+      };
+    }
+
+    if (outcome === 'text_only' && obs.replyText.length > 0 && !obs.hasMedia) {
+      textOnlyConfirms += 1;
+      const shouldConfirmOnce = typeof page.waitForTimeout === 'function' && deadline - Date.now() > 100;
+      if (!shouldConfirmOnce || textOnlyConfirms >= 2) {
+        return {
+          status: 'error',
+          replyText: obs.replyText,
+          chatUrl,
+          error: 'Gemini returned a text-only response without generated media.',
+        };
+      }
+    } else {
+      textOnlyConfirms = 0;
+    }
+
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      return {
+        status: 'timeout',
+        replyText: lastReplyText,
+        chatUrl,
+        error: `Timed out after ${timeoutMs}ms waiting for ${target} generation.`,
+      };
+    }
+
+    await delay(Math.min(pollMs, remainingMs));
+  }
+}
+
+function deduplicateFilenames(filenames) {
+  const counts = new Map();
+  for (const name of filenames) {
+    const base = path.basename(name);
+    counts.set(base, (counts.get(base) ?? 0) + 1);
+  }
+
+  const seen = new Map();
+  return filenames.map((name) => {
+    const base = path.basename(name);
+    if ((counts.get(base) ?? 0) <= 1) {
+      return base;
+    }
+    const idx = (seen.get(base) ?? 0) + 1;
+    seen.set(base, idx);
+    const parsed = path.parse(base);
+    return `${parsed.name}-${idx}${parsed.ext}`;
+  });
+}
+
+/**
+ * Click native Gemini download buttons while awaiting Playwright `download` events, save to resolved paths,
+ * and validate every saved file is non-empty (`sizeBytes > 0`).
+ */
+export async function downloadGeneratedMedia(page, opts) {
+  if (!opts || typeof opts !== 'object') {
+    throw new Error('Options object is required');
+  }
+  const { target, outputDir, output, cwd, now, timeoutMs = DEFAULT_DOWNLOAD_TIMEOUT_MS } = opts;
+  if (!LOCATORS.targetTools[target]) {
+    throw new Error(`Invalid target "${target}"`);
+  }
+
+  const buttons = await findDownloadButtons(page);
+  if (buttons.length === 0) {
+    throw new Error('No download button found for generated media');
+  }
+
+  const downloads = [];
+  for (const button of buttons) {
+    const downloadPromise = page.waitForEvent('download', { timeout: timeoutMs });
+    downloadPromise.catch(() => {});
+    await button.click();
+    const download = await downloadPromise;
+    if (typeof download.failure === 'function') {
+      const failure = await download.failure();
+      if (failure) {
+        throw new Error(`Browser download failed: ${failure}`);
+      }
+    }
+    downloads.push(download);
+  }
+
+  const fallbackName = DEFAULT_FILENAME_BY_TARGET[target];
+  const rawNames = downloads.map((dl) => {
+    const suggested = typeof dl.suggestedFilename === 'function' ? dl.suggestedFilename() : '';
+    return typeof suggested === 'string' && suggested.trim().length > 0 ? path.basename(suggested.trim()) : fallbackName;
+  });
+
+  const filenames = output !== undefined ? rawNames : deduplicateFilenames(rawNames);
+  const destPaths = resolveOutputPaths({
+    target,
+    outputDir,
+    output,
+    filenames,
+    now,
+    cwd,
+  });
+
+  const artifacts = [];
+  for (let i = 0; i < downloads.length; i += 1) {
+    const destPath = path.resolve(destPaths[i]);
+    await fs.promises.mkdir(path.dirname(destPath), { recursive: true });
+    await downloads[i].saveAs(destPath);
+
+    const stat = await fs.promises.stat(destPath);
+    if (!stat.isFile() || stat.size <= 0) {
+      try {
+        await fs.promises.unlink(destPath);
+      } catch {
+        // Ignore cleanup failure for invalid 0-byte download.
+      }
+      throw new Error(`Downloaded file is empty (0 bytes): ${destPath}`);
+    }
+
+    artifacts.push({
+      path: destPath,
+      filename: path.basename(destPath),
+      mimeType: inferMimeType(destPath),
+      sizeBytes: stat.size,
+    });
+  }
+
+  return artifacts;
+}
+
+async function readAriaSnapshotText(page) {
+  if (typeof page.ariaSnapshot === 'function') {
+    return String((await page.ariaSnapshot()) ?? '');
+  }
+  if (typeof page.locator === 'function') {
+    const body = page.locator('body');
+    if (typeof body.ariaSnapshot === 'function') {
+      return String((await body.ariaSnapshot()) ?? '');
+    }
+  }
+  if (page.accessibility && typeof page.accessibility.snapshot === 'function') {
+    const tree = await page.accessibility.snapshot();
+    return `${JSON.stringify(tree, null, 2)}\n`;
+  }
+  return '';
+}
+
+/**
+ * Save read-only accessibility snapshot text and a PNG screenshot for troubleshooting UI failures.
+ * Never reads or persists cookies or browser storage.
+ */
+export async function captureDiagnostics(page, diagnosticsDir, tag) {
+  if (typeof diagnosticsDir !== 'string' || diagnosticsDir.trim().length === 0) {
+    throw new Error('diagnosticsDir must be a non-empty string');
+  }
+
+  await fs.promises.mkdir(diagnosticsDir, { recursive: true, mode: 0o700 });
+  const safeTag = String(tag || 'diag')
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'diag';
+  const baseName = `${safeTag}-${Date.now()}`;
+
+  let snapshotPath = path.join(diagnosticsDir, `${baseName}.aria.txt`);
+  try {
+    const snapshotText = await readAriaSnapshotText(page);
+    if (snapshotText.length > 0) {
+      await fs.promises.writeFile(snapshotPath, snapshotText, { encoding: 'utf8', mode: 0o600 });
+    } else {
+      snapshotPath = null;
+    }
+  } catch {
+    snapshotPath = null;
+  }
+
+  let screenshotPath = path.join(diagnosticsDir, `${baseName}.png`);
+  try {
+    if (typeof page.screenshot === 'function') {
+      await page.screenshot({ path: screenshotPath, fullPage: true });
+      await fs.promises.chmod(screenshotPath, 0o600);
+    } else {
+      screenshotPath = null;
+    }
+  } catch {
+    screenshotPath = null;
+  }
+
+  return {
+    snapshotPath,
+    screenshotPath,
+  };
+}

@@ -1,0 +1,1042 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  findChromeExecutable,
+  isPlaywrightAvailable,
+  spawnNativeChromeForLogin,
+  launchPlaywrightContext,
+} from '../scripts/lib/chrome-launcher.mjs';
+import {
+  classifyPageState,
+  classifyResponseOutcome,
+  parseAccountHint,
+  isChatClean,
+  inspectAuthState,
+  ensureNewChat,
+  selectCreationTool,
+  submitVerbatimPrompt,
+  waitForGenerationResult,
+  downloadGeneratedMedia,
+  captureDiagnostics,
+} from '../scripts/lib/gemini-ui.mjs';
+import { GEMINI_URL } from '../scripts/lib/constants.mjs';
+
+function makeLocator(getElements) {
+  function build(index = null) {
+    const resolveList = () => {
+      const list = getElements();
+      if (index === null) {
+        return list;
+      }
+      return index >= 0 && index < list.length ? [list[index]] : [];
+    };
+
+    return {
+      first() {
+        return build(0);
+      },
+      last() {
+        const list = getElements();
+        return build(list.length > 0 ? list.length - 1 : 0);
+      },
+      nth(i) {
+        return build(i);
+      },
+      async count() {
+        return resolveList().length;
+      },
+      async isVisible() {
+        const el = resolveList()[0];
+        return Boolean(el && el.visible !== false);
+      },
+      async isEnabled() {
+        const el = resolveList()[0];
+        return Boolean(el && el.visible !== false && !el.disabled);
+      },
+      async isDisabled() {
+        const el = resolveList()[0];
+        return Boolean(el && el.disabled);
+      },
+      async getAttribute(name) {
+        const el = resolveList()[0];
+        if (!el) return null;
+        if (name === 'aria-label') return el.ariaLabel ?? el.name ?? null;
+        if (name === 'aria-disabled') return el.disabled ? 'true' : null;
+        return el.attributes?.[name] ?? null;
+      },
+      async innerText() {
+        const el = resolveList()[0];
+        return el?.text ?? '';
+      },
+      async textContent() {
+        const el = resolveList()[0];
+        return el?.text ?? '';
+      },
+      async inputValue() {
+        const el = resolveList()[0];
+        if (el?.isContentEditable) {
+          throw new Error('Not an input element');
+        }
+        return el?.value ?? '';
+      },
+      async click() {
+        const el = resolveList()[0];
+        if (!el) throw new Error('Element not found for click');
+        if (el.disabled) throw new Error('Element is disabled');
+        await el.onClick?.();
+      },
+      async fill(value) {
+        const el = resolveList()[0];
+        if (!el) throw new Error('Element not found for fill');
+        el.value = value;
+        el.filledCalls = (el.filledCalls ?? 0) + 1;
+        await el.onFill?.(value);
+      },
+      async press(key) {
+        const el = resolveList()[0];
+        if (!el) throw new Error('Element not found for press');
+        el.pressedKeys = [...(el.pressedKeys ?? []), key];
+        await el.onPress?.(key);
+      },
+      async ariaSnapshot() {
+        const el = resolveList()[0];
+        return el?.ariaSnapshotText ?? '';
+      },
+      locator(subSelector) {
+        return makeLocator(() => {
+          const parent = resolveList()[0];
+          if (!parent || !Array.isArray(parent.children)) return [];
+          return matchSelector(parent.children, subSelector);
+        });
+      },
+      getByRole(role, opts = {}) {
+        return makeLocator(() => {
+          const parent = resolveList()[0];
+          const pool = parent?.children ?? [];
+          return matchRole(pool, role, opts);
+        });
+      },
+    };
+  }
+  return build(null);
+}
+
+function flattenTree(elements) {
+  const result = [];
+  for (const el of elements) {
+    if (!el || el.visible === false) continue;
+    result.push(el);
+    if (Array.isArray(el.children) && el.children.length > 0) {
+      result.push(...flattenTree(el.children));
+    }
+  }
+  return result;
+}
+
+function matchName(candidate, expected, exact = false) {
+  if (expected === undefined) return true;
+  if (typeof candidate !== 'string') return false;
+  if (expected instanceof RegExp) return expected.test(candidate);
+  if (exact) return candidate === expected;
+  return candidate.toLowerCase().includes(String(expected).toLowerCase());
+}
+
+function matchRole(elements, role, opts = {}) {
+  return flattenTree(elements).filter((el) => {
+    if (el.visible === false) return false;
+    if (el.role !== role) return false;
+    return matchName(el.name ?? el.ariaLabel ?? el.text ?? '', opts.name, opts.exact);
+  });
+}
+
+function matchSelector(elements, selector) {
+  const parts = selector.split(',').map((s) => s.trim());
+  const out = [];
+  for (const el of flattenTree(elements)) {
+    if (el.visible === false) continue;
+    const matched = parts.some((part) => {
+      if (part === 'body') return el.tag === 'body';
+      if (part === 'img' || part.endsWith(' img')) return el.tag === 'img';
+      if (part === 'video' || part.endsWith(' video')) return el.tag === 'video';
+      if (part === 'audio' || part.endsWith(' audio')) return el.tag === 'audio';
+      if (part === 'user-query') return el.tag === 'user-query';
+      if (part === 'model-response') return el.tag === 'model-response';
+      if (part === '[role="menu"]' && el.role === 'menu') return true;
+      if (el.tag === part) return true;
+      if (el.selectors?.includes(part)) return true;
+      return false;
+    });
+    if (matched) out.push(el);
+  }
+  return out;
+}
+
+function createFakePage(initial = {}) {
+  const emitter = new EventEmitter();
+  const state = {
+    url: initial.url ?? GEMINI_URL,
+    bodyText: initial.bodyText ?? '',
+    elements: initial.elements ?? [],
+    ariaSnapshotText: initial.ariaSnapshotText ?? '- document:\n  - textbox "问问 Gemini"',
+    gotoCalls: [],
+    cookiesAccessed: false,
+  };
+
+  const page = {
+    url() {
+      return state.url;
+    },
+    setUrl(nextUrl) {
+      state.url = nextUrl;
+    },
+    setBodyText(nextText) {
+      state.bodyText = nextText;
+    },
+    setElements(nextElements) {
+      state.elements = nextElements;
+    },
+    getGotoCalls() {
+      return state.gotoCalls;
+    },
+    async goto(targetUrl) {
+      state.gotoCalls.push(targetUrl);
+      state.url = targetUrl;
+      await initial.onGoto?.(targetUrl, state);
+    },
+    getByRole(role, opts = {}) {
+      return makeLocator(() => matchRole(state.elements, role, opts));
+    },
+    getByLabel(text, opts = {}) {
+      return makeLocator(() =>
+        state.elements.filter(
+          (el) => el.visible !== false && matchName(el.ariaLabel ?? el.name ?? '', text, opts.exact),
+        ),
+      );
+    },
+    getByPlaceholder(text, opts = {}) {
+      return makeLocator(() =>
+        state.elements.filter(
+          (el) => el.visible !== false && matchName(el.placeholder ?? '', text, opts.exact),
+        ),
+      );
+    },
+    getByText(text, opts = {}) {
+      return makeLocator(() =>
+        state.elements.filter(
+          (el) => el.visible !== false && matchName(el.text ?? el.name ?? '', text, opts.exact),
+        ),
+      );
+    },
+    locator(selector) {
+      if (selector === 'body') {
+        return makeLocator(() => [
+          {
+            tag: 'body',
+            visible: true,
+            text: state.bodyText,
+            ariaSnapshotText: state.ariaSnapshotText,
+            children: state.elements,
+          },
+        ]);
+      }
+      return makeLocator(() => matchSelector(state.elements, selector));
+    },
+    async ariaSnapshot() {
+      return state.ariaSnapshotText;
+    },
+    async screenshot({ path: outPath }) {
+      fs.writeFileSync(outPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    },
+    waitForEvent(eventName, opts = {}) {
+      const timeoutMs = opts.timeout ?? 5000;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          emitter.off(eventName, onEvent);
+          reject(new Error(`Timeout waiting for ${eventName}`));
+        }, timeoutMs);
+        function onEvent(payload) {
+          clearTimeout(timer);
+          resolve(payload);
+        }
+        emitter.once(eventName, onEvent);
+      });
+    },
+    emitDownload(downloadObj) {
+      emitter.emit('download', downloadObj);
+    },
+    context() {
+      return {
+        cookies() {
+          state.cookiesAccessed = true;
+          throw new Error('Forbidden cookie access');
+        },
+        storageState() {
+          state.cookiesAccessed = true;
+          throw new Error('Forbidden storageState access');
+        },
+      };
+    },
+    _state: state,
+  };
+  return page;
+}
+
+test('chrome-launcher: findChromeExecutable respects GEMINI_CHROME_PATH override and OS fallbacks', () => {
+  const overridePath = '/custom/bin/Google Chrome';
+  assert.equal(
+    findChromeExecutable(
+      { GEMINI_CHROME_PATH: overridePath },
+      { existsSync: (p) => p === overridePath, platform: 'darwin' },
+    ),
+    overridePath,
+  );
+  assert.equal(
+    findChromeExecutable(
+      { GEMINI_CHROME_PATH: '/nonexistent/chrome' },
+      {
+        existsSync: (p) => p === '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        platform: 'darwin',
+      },
+    ),
+    null,
+  );
+  assert.equal(
+    findChromeExecutable(
+      { GEMINI_CHROME_PATH: '   ' },
+      {
+        existsSync: (p) => p === '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        platform: 'darwin',
+      },
+    ),
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  );
+  assert.equal(
+    findChromeExecutable(
+      {},
+      {
+        existsSync: (p) => p === '/usr/bin/google-chrome',
+        platform: 'linux',
+      },
+    ),
+    '/usr/bin/google-chrome',
+  );
+  assert.equal(
+    findChromeExecutable({}, { existsSync: () => false, platform: 'darwin' }),
+    null,
+  );
+});
+
+test('chrome-launcher: isPlaywrightAvailable detects playwright chromium launcher', async () => {
+  assert.equal(
+    await isPlaywrightAvailable({
+      importPlaywright: async () => ({
+        chromium: { launchPersistentContext: async () => ({}) },
+      }),
+    }),
+    true,
+  );
+  assert.equal(
+    await isPlaywrightAvailable({
+      importPlaywright: async () => {
+        throw new Error('Cannot find package playwright');
+      },
+    }),
+    false,
+  );
+});
+
+test('chrome-launcher: spawnNativeChromeForLogin spawns stock Chrome with zero automation/CDP flags and handles timeout', async () => {
+  const calls = [];
+  const messages = [];
+  const spawnOk = (exe, args, opts) => {
+    calls.push({ exe, args, opts });
+    const child = new EventEmitter();
+    child.kill = () => true;
+    queueMicrotask(() => child.emit('close', 0));
+    return child;
+  };
+
+  const res = await spawnNativeChromeForLogin({
+    chromePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    profileDir: '/tmp/gwm-profile-work',
+    spawnFn: spawnOk,
+    onMessage: (m) => messages.push(m),
+  });
+
+  assert.deepEqual(res, { exitCode: 0, timedOut: false });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].args, [
+    '--user-data-dir=/tmp/gwm-profile-work',
+    '--no-first-run',
+    '--no-default-browser-check',
+    'https://gemini.google.com/app',
+  ]);
+  for (const arg of calls[0].args) {
+    assert.equal(arg.includes('--enable-automation'), false);
+    assert.equal(arg.includes('--remote-debugging-port'), false);
+  }
+  assert.ok(messages.length >= 1);
+
+  const killedSignals = [];
+  const spawnHang = () => {
+    const child = new EventEmitter();
+    child.kill = (sig) => {
+      killedSignals.push(sig);
+      child.emit('close', null);
+      return true;
+    };
+    return child;
+  };
+  const timeoutRes = await spawnNativeChromeForLogin({
+    chromePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    profileDir: '/tmp/gwm-profile-timeout',
+    timeoutMs: 25,
+    spawnFn: spawnHang,
+  });
+  assert.deepEqual(timeoutRes, { exitCode: null, timedOut: true });
+  assert.ok(killedSignals.length >= 1);
+});
+
+test('chrome-launcher: launchPlaywrightContext launches persistent Chrome context keeping real Keychain', async () => {
+  const launchCalls = [];
+  const fakeContext = { close: async () => {} };
+  const fakePw = {
+    chromium: {
+      async launchPersistentContext(userDataDir, options) {
+        launchCalls.push({ userDataDir, options });
+        return fakeContext;
+      },
+    },
+  };
+
+  const ctxHeadless = await launchPlaywrightContext({
+    profileDir: '/tmp/profile-default',
+    playwrightMod: fakePw,
+  });
+  assert.equal(ctxHeadless, fakeContext);
+  assert.deepEqual(launchCalls[0], {
+    userDataDir: '/tmp/profile-default',
+    options: {
+      channel: 'chrome',
+      headless: true,
+      acceptDownloads: true,
+      ignoreDefaultArgs: ['--use-mock-keychain'],
+    },
+  });
+
+  await launchPlaywrightContext({
+    profileDir: '/tmp/profile-headed',
+    headed: true,
+    playwrightMod: fakePw,
+  });
+  assert.equal(launchCalls[1].options.headless, false);
+  assert.deepEqual(launchCalls[1].options.ignoreDefaultArgs, ['--use-mock-keychain']);
+});
+
+test('pure classifiers: classifyPageState, classifyResponseOutcome, parseAccountHint, isChatClean', () => {
+  assert.equal(
+    classifyPageState({
+      url: 'https://gemini.google.com/app',
+      bodyText: 'Ask Gemini',
+      hasSignInButton: false,
+      hasComposer: true,
+    }),
+    'ready',
+  );
+  assert.equal(
+    classifyPageState({
+      url: 'https://accounts.google.com/v3/signin/identifier',
+      bodyText: 'Sign in',
+      hasSignInButton: true,
+      hasComposer: false,
+    }),
+    'auth_required',
+  );
+  assert.equal(
+    classifyPageState({
+      url: 'https://gemini.google.com/app',
+      bodyText: 'Sign in to continue',
+      hasSignInButton: true,
+      hasComposer: true,
+    }),
+    'auth_required',
+  );
+  assert.equal(
+    classifyPageState({
+      url: 'https://accounts.google.com/signin/v2/challenge/totp',
+      bodyText: '2-Step Verification — verify you are human',
+      hasSignInButton: false,
+      hasComposer: false,
+    }),
+    'challenge_required',
+  );
+  assert.equal(
+    classifyPageState({
+      url: 'https://gemini.google.com/app',
+      bodyText: '请完成人机身份验证以继续',
+      hasSignInButton: false,
+      hasComposer: false,
+    }),
+    'challenge_required',
+  );
+
+  assert.equal(
+    classifyResponseOutcome({
+      hasMedia: false,
+      hasDownloadButton: false,
+      isGenerating: true,
+      replyText: '',
+    }),
+    'generating',
+  );
+  assert.equal(
+    classifyResponseOutcome({
+      hasMedia: true,
+      hasDownloadButton: true,
+      isGenerating: false,
+      replyText: 'Here is your generated image.',
+    }),
+    'ready',
+  );
+  assert.equal(
+    classifyResponseOutcome({
+      hasMedia: false,
+      hasDownloadButton: true,
+      isGenerating: false,
+      replyText: 'No media rendered.',
+    }),
+    'text_only',
+  );
+  assert.equal(
+    classifyResponseOutcome({
+      hasMedia: false,
+      hasDownloadButton: false,
+      isGenerating: false,
+      replyText: 'Here is a text description of a cat instead.',
+    }),
+    'text_only',
+  );
+  assert.equal(
+    classifyResponseOutcome({
+      hasMedia: false,
+      hasDownloadButton: false,
+      isGenerating: false,
+      replyText: "I can't generate that image because it violates our safety policy. Please try again later.",
+    }),
+    'policy_refused',
+  );
+  assert.equal(
+    classifyResponseOutcome({
+      hasMedia: false,
+      hasDownloadButton: false,
+      isGenerating: false,
+      replyText: '我无法生成该内容，违反内容政策，请稍后再试。',
+    }),
+    'policy_refused',
+  );
+  assert.equal(
+    classifyResponseOutcome({
+      hasMedia: false,
+      hasDownloadButton: false,
+      isGenerating: false,
+      replyText: '您已达到生成次数上限，请稍后再试。',
+    }),
+    'quota_exceeded',
+  );
+
+  assert.equal(parseAccountHint('Google Account: Alice (alice@example.com)'), 'alice@example.com');
+  assert.equal(parseAccountHint('Google 账号：Alice (alice@example.com)'), 'alice@example.com');
+  assert.equal(parseAccountHint('Google Account: Alice'), 'Alice');
+  assert.equal(parseAccountHint('Google Account'), null);
+  assert.equal(parseAccountHint(null), null);
+
+  assert.equal(isChatClean({ url: 'https://gemini.google.com/app', turnCount: 0 }), true);
+  assert.equal(isChatClean({ url: 'https://gemini.google.com/u/1/app/', turnCount: 0 }), true);
+  assert.equal(isChatClean({ url: 'https://gemini.google.com/app/c12345', turnCount: 0 }), false);
+  assert.equal(isChatClean({ url: 'https://gemini.google.com/app', turnCount: 1 }), false);
+});
+
+test('gemini-ui: inspectAuthState and ensureNewChat check auth and reset dirty chats', async () => {
+  const page = createFakePage({
+    url: 'https://gemini.google.com/app/oldchat99',
+    bodyText: 'Previous chat',
+    elements: [
+      { role: 'textbox', name: '问问 Gemini', ariaLabel: '问问 Gemini' },
+      { role: 'button', name: 'Google 账号：Bob (bob@example.com)', ariaLabel: 'Google 账号：Bob (bob@example.com)' },
+      { tag: 'model-response', text: 'Old reply' },
+      {
+        role: 'button',
+        name: '发起新对话',
+        onClick() {
+          page.setUrl('https://gemini.google.com/app');
+          page.setElements([
+            { role: 'textbox', name: '问问 Gemini', ariaLabel: '问问 Gemini' },
+            { role: 'button', name: 'Google 账号：Bob (bob@example.com)', ariaLabel: 'Google 账号：Bob (bob@example.com)' },
+          ]);
+        },
+      },
+    ],
+  });
+
+  const auth = await inspectAuthState(page);
+  assert.deepEqual(auth, {
+    state: 'ready',
+    emailHint: 'bob@example.com',
+    url: 'https://gemini.google.com/app/oldchat99',
+  });
+
+  await ensureNewChat(page);
+  assert.equal(page.url(), 'https://gemini.google.com/app');
+  assert.equal(page.getGotoCalls().length, 0);
+
+  const stuckPage = createFakePage({
+    url: 'https://gemini.google.com/app/stuck',
+    elements: [
+      { role: 'textbox', name: 'Ask Gemini' },
+      { tag: 'user-query', text: 'old' },
+    ],
+    onGoto(_url, st) {
+      st.elements = [{ role: 'textbox', name: 'Ask Gemini' }];
+    },
+  });
+  await ensureNewChat(stuckPage);
+  assert.deepEqual(stuckPage.getGotoCalls(), [GEMINI_URL]);
+});
+
+test('gemini-ui: selectCreationTool handles direct tool, More tools submenu, tool_unavailable, and ui_changed', async () => {
+  const composerA = { role: 'textbox', name: '问问 Gemini', value: '' };
+  const pageDirect = createFakePage({
+    elements: [
+      composerA,
+      {
+        role: 'button',
+        name: '工具',
+        onClick() {
+          pageDirect.setElements([
+            composerA,
+            { role: 'button', name: '工具' },
+            {
+              role: 'menuitem',
+              name: '制作图片',
+              onClick() {
+                pageDirect.setElements([
+                  composerA,
+                  { role: 'button', name: '工具' },
+                  { role: 'button', name: '取消选择 制作图片', ariaLabel: '取消选择 制作图片' },
+                ]);
+              },
+            },
+          ]);
+        },
+      },
+    ],
+  });
+  assert.deepEqual(await selectCreationTool(pageDirect, 'image'), { ok: true });
+
+  const composerB = { role: 'textbox', name: '问问 Gemini', value: '' };
+  const pageMoreTools = createFakePage({
+    elements: [
+      composerB,
+      {
+        role: 'button',
+        name: '+',
+        onClick() {
+          pageMoreTools.setElements([
+            composerB,
+            { role: 'button', name: '+' },
+            { role: 'menuitem', name: '制作图片' },
+            {
+              role: 'menuitem',
+              name: '更多工具',
+              onClick() {
+                pageMoreTools.setElements([
+                  composerB,
+                  { role: 'button', name: '+' },
+                  {
+                    role: 'menuitem',
+                    name: '制作音乐',
+                    onClick() {
+                      pageMoreTools.setElements([
+                        composerB,
+                        { role: 'button', name: '+' },
+                        { role: 'button', name: '制作音乐' },
+                      ]);
+                    },
+                  },
+                ]);
+              },
+            },
+          ]);
+        },
+      },
+    ],
+  });
+  assert.deepEqual(await selectCreationTool(pageMoreTools, 'music'), { ok: true });
+
+  const composerMissing = { role: 'textbox', name: '问问 Gemini', value: '' };
+  const pageUnavailable = createFakePage({
+    elements: [
+      composerMissing,
+      {
+        role: 'button',
+        name: 'Tools',
+        onClick() {
+          pageUnavailable.setElements([
+            composerMissing,
+            { role: 'button', name: 'Tools' },
+            { role: 'menuitem', name: 'Create image' },
+            { role: 'menuitem', name: 'Create video', disabled: true },
+          ]);
+        },
+      },
+    ],
+  });
+  const unavailableDisabled = await selectCreationTool(pageUnavailable, 'video');
+  assert.equal(unavailableDisabled.ok, false);
+  assert.equal(unavailableDisabled.status, 'tool_unavailable');
+  assert.equal(composerMissing.filledCalls ?? 0, 0);
+  assert.equal(composerMissing.value, '');
+
+  const unavailableMissing = await selectCreationTool(pageUnavailable, 'music');
+  assert.equal(unavailableMissing.ok, false);
+  assert.equal(unavailableMissing.status, 'tool_unavailable');
+  assert.equal(composerMissing.filledCalls ?? 0, 0);
+
+  const composerUiChanged = { role: 'textbox', name: 'Ask Gemini', value: '' };
+  const pageNoChip = createFakePage({
+    elements: [
+      composerUiChanged,
+      {
+        role: 'button',
+        name: 'Add tools',
+        onClick() {
+          pageNoChip.setElements([
+            composerUiChanged,
+            { role: 'button', name: 'Add tools' },
+            {
+              role: 'menuitem',
+              name: 'Create video',
+              onClick() {
+                pageNoChip.setElements([composerUiChanged, { role: 'button', name: 'Add tools' }]);
+              },
+            },
+          ]);
+        },
+      },
+    ],
+  });
+  const uiChangedRes = await selectCreationTool(pageNoChip, 'video');
+  assert.equal(uiChangedRes.ok, false);
+  assert.equal(uiChangedRes.status, 'ui_changed');
+  assert.equal(composerUiChanged.filledCalls ?? 0, 0);
+});
+
+test('gemini-ui: submitVerbatimPrompt inserts multi-line prompt untouched and clicks Send', async () => {
+  const prompt = '  --ar 16:9\n"neon rain" in Tokyo 🌧️\nline 3  ';
+  let sendClicks = 0;
+  const composer = { role: 'textbox', name: '问问 Gemini', value: '', isContentEditable: true };
+  const page = createFakePage({
+    elements: [
+      composer,
+      {
+        role: 'button',
+        name: '发送',
+        onClick() {
+          sendClicks += 1;
+        },
+      },
+    ],
+  });
+
+  await submitVerbatimPrompt(page, prompt);
+  assert.equal(composer.value, prompt);
+  assert.equal(sendClicks, 1);
+});
+
+test('gemini-ui: waitForGenerationResult handles ready, text_only, quota_exceeded, policy_refused, and timeout with chatUrl', async () => {
+  const readyPage = createFakePage({
+    url: 'https://gemini.google.com/app/chat-ready',
+    elements: [
+      {
+        tag: 'model-response',
+        text: 'Generated image',
+        children: [
+          { tag: 'img', visible: true },
+          { role: 'button', name: '下载完整尺寸', visible: true },
+        ],
+      },
+    ],
+  });
+  const readyRes = await waitForGenerationResult(readyPage, { target: 'image', timeoutMs: 200, pollMs: 10 });
+  assert.deepEqual(readyRes, {
+    status: 'ready',
+    replyText: 'Generated image',
+    chatUrl: 'https://gemini.google.com/app/chat-ready',
+  });
+
+  const textOnlyPage = createFakePage({
+    url: 'https://gemini.google.com/app/chat-text',
+    elements: [{ tag: 'model-response', text: 'Sorry, here is a story instead.' }],
+  });
+  const textOnlyRes = await waitForGenerationResult(textOnlyPage, { target: 'image', timeoutMs: 200, pollMs: 10 });
+  assert.equal(textOnlyRes.status, 'error');
+  assert.equal(textOnlyRes.chatUrl, 'https://gemini.google.com/app/chat-text');
+
+  const quotaPage = createFakePage({
+    url: 'https://gemini.google.com/app/chat-quota',
+    elements: [{ tag: 'model-response', text: 'You have reached your daily limit. Please try again later.' }],
+  });
+  const quotaRes = await waitForGenerationResult(quotaPage, { target: 'video', timeoutMs: 200, pollMs: 10 });
+  assert.equal(quotaRes.status, 'quota_exceeded');
+
+  const refusalPage = createFakePage({
+    url: 'https://gemini.google.com/app/chat-refused',
+    elements: [
+      {
+        tag: 'model-response',
+        text: "I can't generate that because it violates safety policy. Please try again later.",
+      },
+    ],
+  });
+  const refusalRes = await waitForGenerationResult(refusalPage, { target: 'image', timeoutMs: 200, pollMs: 10 });
+  assert.equal(refusalRes.status, 'policy_refused');
+
+  const timeoutPage = createFakePage({
+    url: 'https://gemini.google.com/app/chat-pending-999',
+    elements: [
+      { role: 'button', name: '停止生成' },
+      { tag: 'model-response', text: '' },
+    ],
+  });
+  const timeoutRes = await waitForGenerationResult(timeoutPage, { target: 'music', timeoutMs: 40, pollMs: 10 });
+  assert.equal(timeoutRes.status, 'timeout');
+  assert.equal(timeoutRes.chatUrl, 'https://gemini.google.com/app/chat-pending-999');
+});
+
+test('gemini-ui: downloadGeneratedMedia uses waitForEvent(download), suffixes multi-output, and rejects 0-byte files', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gwm-ui-dl-'));
+  try {
+    const outPrefix = path.join(tmp, 'out', 'art.png');
+    const page = createFakePage({
+      elements: [
+        {
+          tag: 'model-response',
+          children: [
+            {
+              role: 'button',
+              name: '下载完整尺寸',
+              onClick() {
+                queueMicrotask(() => {
+                  page.emitDownload({
+                    suggestedFilename: () => 'first.png',
+                    failure: async () => null,
+                    async saveAs(dest) {
+                      fs.writeFileSync(dest, 'image-bytes-1');
+                    },
+                  });
+                });
+              },
+            },
+            {
+              role: 'button',
+              name: '下载完整尺寸',
+              onClick() {
+                queueMicrotask(() => {
+                  page.emitDownload({
+                    suggestedFilename: () => 'second.png',
+                    failure: async () => null,
+                    async saveAs(dest) {
+                      fs.writeFileSync(dest, 'image-bytes-22');
+                    },
+                  });
+                });
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+    const files = await downloadGeneratedMedia(page, { target: 'image', output: outPrefix, timeoutMs: 1000 });
+    assert.deepEqual(files, [
+      {
+        path: path.join(tmp, 'out', 'art-1.png'),
+        filename: 'art-1.png',
+        mimeType: 'image/png',
+        sizeBytes: 13,
+      },
+      {
+        path: path.join(tmp, 'out', 'art-2.png'),
+        filename: 'art-2.png',
+        mimeType: 'image/png',
+        sizeBytes: 14,
+      },
+    ]);
+
+    const zeroPage = createFakePage({
+      elements: [
+        {
+          tag: 'model-response',
+          children: [
+            {
+              role: 'button',
+              name: 'Download',
+              onClick() {
+                queueMicrotask(() => {
+                  zeroPage.emitDownload({
+                    suggestedFilename: () => 'empty.mp4',
+                    failure: async () => null,
+                    async saveAs(dest) {
+                      fs.writeFileSync(dest, '');
+                    },
+                  });
+                });
+              },
+            },
+          ],
+        },
+      ],
+    });
+    await assert.rejects(
+      () => downloadGeneratedMedia(zeroPage, { target: 'video', outputDir: tmp, timeoutMs: 1000 }),
+      /empty|0 bytes/i,
+    );
+
+    const dupDir = path.join(tmp, 'dup-dir');
+    const dupPage = createFakePage({
+      elements: [
+        {
+          tag: 'model-response',
+          children: [
+            {
+              role: 'button',
+              name: 'Download full size',
+              onClick() {
+                queueMicrotask(() => {
+                  dupPage.emitDownload({
+                    suggestedFilename: () => 'Gemini_Image.png',
+                    failure: async () => null,
+                    async saveAs(dest) {
+                      fs.writeFileSync(dest, 'img-one');
+                    },
+                  });
+                });
+              },
+            },
+            {
+              role: 'button',
+              name: 'Download full size',
+              onClick() {
+                queueMicrotask(() => {
+                  dupPage.emitDownload({
+                    suggestedFilename: () => 'Gemini_Image.png',
+                    failure: async () => null,
+                    async saveAs(dest) {
+                      fs.writeFileSync(dest, 'img-two');
+                    },
+                  });
+                });
+              },
+            },
+          ],
+        },
+      ],
+    });
+    const dupFiles = await downloadGeneratedMedia(dupPage, {
+      target: 'image',
+      outputDir: dupDir,
+      timeoutMs: 1000,
+    });
+    assert.deepEqual(
+      dupFiles.map((f) => f.filename),
+      ['Gemini_Image-1.png', 'Gemini_Image-2.png'],
+    );
+    assert.equal(fs.readFileSync(dupFiles[0].path, 'utf8'), 'img-one');
+    assert.equal(fs.readFileSync(dupFiles[1].path, 'utf8'), 'img-two');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('gemini-ui: ignores home suggestion buttons outside menu and resolves sibling media inside model-response', async () => {
+  let suggestionClicked = false;
+  const pageWithSuggestion = createFakePage({
+    elements: [
+      { role: 'textbox', name: 'Ask Gemini', value: '' },
+      {
+        role: 'button',
+        name: 'Create image',
+        onClick() {
+          suggestionClicked = true;
+        },
+      },
+      {
+        role: 'button',
+        name: 'Tools',
+        onClick() {
+          pageWithSuggestion.setElements([
+            { role: 'textbox', name: 'Ask Gemini', value: '' },
+            {
+              role: 'button',
+              name: 'Create image',
+              onClick() {
+                suggestionClicked = true;
+              },
+            },
+            { role: 'button', name: 'Tools' },
+            {
+              role: 'menu',
+              children: [{ role: 'menuitem', name: 'Deep Research' }],
+            },
+          ]);
+        },
+      },
+    ],
+  });
+
+  const unavailable = await selectCreationTool(pageWithSuggestion, 'image');
+  assert.equal(unavailable.ok, false);
+  assert.equal(unavailable.status, 'tool_unavailable');
+  assert.equal(suggestionClicked, false);
+
+  const nestedResponsePage = createFakePage({
+    url: 'https://gemini.google.com/app/nested-1',
+    elements: [
+      {
+        tag: 'model-response',
+        text: 'Done',
+        children: [
+          { tag: 'message-content', text: 'Done' },
+          { tag: 'img', visible: true },
+          { role: 'button', name: 'Download full size', visible: true },
+        ],
+      },
+    ],
+  });
+  const nestedRes = await waitForGenerationResult(nestedResponsePage, {
+    target: 'image',
+    timeoutMs: 200,
+    pollMs: 10,
+  });
+  assert.equal(nestedRes.status, 'ready');
+});
+
+test('gemini-ui: captureDiagnostics writes read-only ariaSnapshot and PNG screenshot without touching cookies', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gwm-ui-diag-'));
+  try {
+    const page = createFakePage({
+      ariaSnapshotText: '- main:\n  - button "Tools"',
+    });
+    const diag = await captureDiagnostics(page, tmp, 'ui-changed');
+    assert.ok(diag.snapshotPath && fs.existsSync(diag.snapshotPath));
+    assert.ok(diag.screenshotPath && fs.existsSync(diag.screenshotPath));
+    assert.equal(fs.readFileSync(diag.snapshotPath, 'utf8'), '- main:\n  - button "Tools"');
+    assert.equal(page._state.cookiesAccessed, false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
