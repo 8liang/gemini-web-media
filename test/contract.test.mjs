@@ -212,3 +212,28 @@ test('buildResult enforces 10-field contract and forbids ok status with empty or
   assert.equal(authList.ready, true);
   assert.deepEqual(authList.accounts, []);
 });
+
+test('buildResult rejects status ok when any file has missing, non-finite, or non-object sizeBytes', () => {
+  const base = { status: 'ok', backend: 'playwright', target: 'image', prompt: 'hi' };
+
+  assert.throws(
+    () => buildResult({ ...base, files: [{ path: '/tmp/a.png', filename: 'a.png' }] }),
+    /sizeBytes|positive|invalid/i,
+  );
+  assert.throws(
+    () => buildResult({ ...base, files: [{ path: '/tmp/a.png', sizeBytes: Number.NaN }] }),
+    /sizeBytes|positive|invalid/i,
+  );
+  assert.throws(
+    () => buildResult({ ...base, files: [{ path: '/tmp/a.png', sizeBytes: Number.POSITIVE_INFINITY }] }),
+    /sizeBytes|positive|invalid/i,
+  );
+  assert.throws(
+    () => buildResult({ ...base, files: [null] }),
+    /sizeBytes|positive|invalid/i,
+  );
+  assert.throws(
+    () => buildResult({ ...base, files: ['/tmp/a.png'] }),
+    /sizeBytes|positive|invalid/i,
+  );
+});

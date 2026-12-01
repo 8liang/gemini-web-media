@@ -196,8 +196,14 @@ export function buildResult(fields = {}) {
       throw new Error('Result with status "ok" requires at least one entry in files');
     }
     for (const file of files) {
-      if (typeof file?.sizeBytes === 'number' && file.sizeBytes <= 0) {
-        throw new Error('Result with status "ok" cannot include 0-byte files');
+      if (
+        !file ||
+        typeof file !== 'object' ||
+        typeof file.sizeBytes !== 'number' ||
+        !Number.isFinite(file.sizeBytes) ||
+        file.sizeBytes <= 0
+      ) {
+        throw new Error('Result with status "ok" requires positive finite sizeBytes on every file (cannot include 0-byte or invalid files)');
       }
     }
   }
