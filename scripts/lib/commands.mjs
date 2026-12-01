@@ -1,0 +1,930 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  DEFAULT_TIMEOUTS_SEC,
+  GEMINI_URL,
+  VALID_TARGETS,
+} from './constants.mjs';
+import {
+  buildAuthListResult,
+  buildResult,
+  resolvePromptInput,
+} from './contract.mjs';
+import {
+  findChromeExecutable,
+  isPlaywrightAvailable,
+  launchPlaywrightContext,
+  spawnNativeChromeForLogin,
+} from './chrome-launcher.mjs';
+import {
+  collectDownloadedFiles,
+  resolveDownloadDir,
+  snapshotDownloadDir,
+  waitForNewDownloads,
+} from './download-watcher.mjs';
+import {
+  captureDiagnostics,
+  downloadGeneratedMedia,
+  ensureNewChat,
+  inspectAuthState,
+  selectCreationTool,
+  submitVerbatimPrompt,
+  waitForGenerationResult,
+} from './gemini-ui.mjs';
+import {
+  getDiagnosticsDir,
+  getProfileDir,
+  listAccounts,
+  loadConfig,
+  removeAccount,
+  resolveStateHome,
+  upsertAccount,
+  useAccount,
+  validateAccountName,
+  withAccountLock,
+} from './state-store.mjs';
+
+const DEFAULT_LOGIN_TIMEOUT_SEC = 600;
+const DEFAULT_COLLECT_TIMEOUT_SEC = 60;
+
+function defaultLog(message) {
+  process.stderr.write(`${message}\n`);
+}
+
+function getEnv(opts, deps) {
+  return opts?.env ?? deps?.env ?? process.env;
+}
+
+function getHomeDir(opts, deps) {
+  if (typeof opts?.homeDir === 'string' && opts.homeDir.length > 0) {
+    return opts.homeDir;
+  }
+  return (deps?.resolveStateHome ?? resolveStateHome)(getEnv(opts, deps));
+}
+
+function parsePositiveNumber(raw, label) {
+  const str = typeof raw === 'number' ? String(raw) : String(raw ?? '').trim();
+  const num = Number(str);
+  if (str.length === 0 || !Number.isFinite(num) || num <= 0) {
+    throw new Error(`Invalid ${label}: ${raw}; expected a positive number`);
+  }
+  return num;
+}
+
+function parsePositiveInt(raw, label) {
+  const str = typeof raw === 'number' ? String(raw) : String(raw ?? '').trim();
+  const num = Number(str);
+  if (str.length === 0 || !Number.isInteger(num) || num < 1) {
+    throw new Error(`Invalid ${label}: ${raw}; expected a positive integer`);
+  }
+  return num;
+}
+
+function resolveTimeoutMs(opts, defaultSec) {
+  if (opts?.timeoutMs !== undefined) {
+    return parsePositiveNumber(opts.timeoutMs, 'timeoutMs');
+  }
+  const rawSec = opts?.timeoutSec ?? opts?.timeout;
+  if (rawSec !== undefined) {
+    return parsePositiveNumber(rawSec, 'timeout') * 1000;
+  }
+  return defaultSec * 1000;
+}
+
+function safePageUrl(page) {
+  try {
+    const url = typeof page?.url === 'function' ? page.url() : '';
+    return typeof url === 'string' && url.length > 0 ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+async function checkPlaywrightAndChrome(env, deps, { requireChromeForLauncher = false } = {}) {
+  const checkChrome =
+    !deps?.launchPlaywrightContext ||
+    Boolean(deps?.findChromeExecutable) ||
+    (requireChromeForLauncher && !deps?.spawnNativeChromeForLogin);
+  let chromePath = null;
+  if (checkChrome) {
+    chromePath = (deps?.findChromeExecutable ?? findChromeExecutable)(env);
+    if (!chromePath) {
+      return {
+        ok: false,
+        chromePath: null,
+        error: 'Google Chrome executable not found.',
+        actionRequired: 'Install Google Chrome or set GEMINI_CHROME_PATH to a valid Chrome binary.',
+      };
+    }
+  }
+
+  const checkPw = !deps?.launchPlaywrightContext || Boolean(deps?.isPlaywrightAvailable);
+  if (checkPw) {
+    const pwReady = await (deps?.isPlaywrightAvailable ?? isPlaywrightAvailable)();
+    if (!pwReady) {
+      return {
+        ok: false,
+        chromePath,
+        error: 'Playwright Chromium launcher is not available.',
+        actionRequired: 'Install dependencies with npm install in the skill directory.',
+      };
+    }
+  }
+
+  return { ok: true, chromePath };
+}
+
+async function withPlaywrightPage(deps, launchOpts, fn) {
+  const launch = deps?.launchPlaywrightContext ?? launchPlaywrightContext;
+  const context = await launch(launchOpts);
+  try {
+    const pages = typeof context?.pages === 'function' ? context.pages() : [];
+    const page = pages[0] ?? (await context.newPage());
+    return await fn(page, context);
+  } finally {
+    if (context && typeof context.close === 'function') {
+      try {
+        await context.close();
+      } catch {
+        // Preserve primary error/result and ensure account lock still releases.
+      }
+    }
+  }
+}
+
+async function captureDiagnosticsSafely(deps, page, diagnosticsDir, tag) {
+  try {
+    const capture = deps?.captureDiagnostics ?? captureDiagnostics;
+    return await capture(page, diagnosticsDir, tag);
+  } catch {
+    return { snapshotPath: null, screenshotPath: null };
+  }
+}
+
+async function resolveAccountFromConfig(opts, homeDir, deps, fallback = 'default') {
+  if (opts?.account !== undefined) {
+    return validateAccountName(opts.account);
+  }
+  const load = deps?.loadConfig ?? loadConfig;
+  const config = await load(homeDir);
+  return validateAccountName(config?.activeAccount ?? fallback);
+}
+
+/**
+ * Open stock Chrome for manual Google sign-in, verify persistence via Playwright, and record metadata only when ready.
+ */
+export async function runAuthLogin(opts = {}, deps = {}) {
+  const env = getEnv(opts, deps);
+  const homeDir = getHomeDir(opts, deps);
+  const log = deps?.log ?? defaultLog;
+
+  let account;
+  let timeoutMs;
+  try {
+    account = validateAccountName(opts?.account ?? 'default');
+    timeoutMs = resolveTimeoutMs(opts, DEFAULT_LOGIN_TIMEOUT_SEC);
+  } catch (err) {
+    return {
+      status: 'error',
+      account: opts?.account ?? null,
+      state: null,
+      emailHint: null,
+      actionRequired: null,
+      error: err.message,
+    };
+  }
+
+  const envCheck = await checkPlaywrightAndChrome(env, deps, { requireChromeForLauncher: true });
+  if (!envCheck.ok) {
+    return {
+      status: 'error',
+      account,
+      state: null,
+      emailHint: null,
+      actionRequired: envCheck.actionRequired,
+      error: envCheck.error,
+    };
+  }
+
+  const lockFn = deps?.withAccountLock ?? withAccountLock;
+  const spawnFn = deps?.spawnNativeChromeForLogin ?? spawnNativeChromeForLogin;
+  const inspectFn = deps?.inspectAuthState ?? inspectAuthState;
+  const upsertFn = deps?.upsertAccount ?? upsertAccount;
+
+  try {
+    return await lockFn(homeDir, account, { command: 'auth login' }, async () => {
+      const profileDir = getProfileDir(homeDir, account);
+      fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+
+      log(`Launching native Chrome for account "${account}"...`);
+
+      const spawnRes = await spawnFn({
+        chromePath: envCheck.chromePath ?? 'chrome',
+        profileDir,
+        url: GEMINI_URL,
+        timeoutMs,
+        onMessage: log,
+      });
+
+      if (spawnRes?.timedOut) {
+        return {
+          status: 'timeout',
+          account,
+          state: null,
+          emailHint: null,
+          profileDir,
+          actionRequired: `Login window timed out for account "${account}". Re-run auth login --account ${account} and close Chrome after signing in.`,
+          error: 'Timed out waiting for manual Chrome login window to close.',
+        };
+      }
+
+      log(`Verifying saved Gemini session for account "${account}"...`);
+
+      return withPlaywrightPage(deps, { profileDir, headed: Boolean(opts?.headed) }, async (page) => {
+        await page.goto(GEMINI_URL, { waitUntil: 'domcontentloaded' });
+        const auth = await inspectFn(page);
+
+        if (auth?.state === 'ready') {
+          const patch = {
+            lastLoginAt: new Date().toISOString(),
+            setActiveIfEmpty: true,
+          };
+          if (opts?.label !== undefined) {
+            patch.label = opts.label;
+          }
+          if (typeof auth.emailHint === 'string' && auth.emailHint.length > 0) {
+            patch.emailHint = auth.emailHint;
+          }
+          const updatedConfig = await upsertFn(homeDir, account, patch);
+
+          return {
+            status: 'ok',
+            account,
+            state: 'ready',
+            emailHint: auth.emailHint ?? null,
+            activeAccount: updatedConfig?.activeAccount ?? account,
+            profileDir,
+            actionRequired: null,
+            error: null,
+          };
+        }
+
+        if (auth?.state === 'challenge_required') {
+          return {
+            status: 'challenge_required',
+            account,
+            state: 'challenge_required',
+            emailHint: null,
+            profileDir,
+            actionRequired: `Google presented a verification challenge for account "${account}". Re-run auth login --account ${account} and complete the challenge in Chrome.`,
+            error: 'Verification challenge encountered while verifying login state.',
+          };
+        }
+
+        return {
+          status: 'auth_required',
+          account,
+          state: auth?.state ?? 'auth_required',
+          emailHint: null,
+          profileDir,
+          actionRequired: `Chrome closed before Google sign-in completed for account "${account}". Re-run auth login --account ${account}, sign in at ${GEMINI_URL}, and close Chrome after Gemini loads.`,
+          error: 'Login was not completed before the Chrome window closed.',
+        };
+      });
+    });
+  } catch (err) {
+    return {
+      status: 'error',
+      account,
+      state: null,
+      emailHint: null,
+      actionRequired: null,
+      error: err?.message ?? String(err),
+    };
+  }
+}
+
+/**
+ * Inspect local Chrome/Playwright readiness and list saved Gemini account profiles.
+ */
+export async function runAuthList(opts = {}, deps = {}) {
+  const env = getEnv(opts, deps);
+  const homeDir = getHomeDir(opts, deps);
+  const chromePath = (deps?.findChromeExecutable ?? findChromeExecutable)(env);
+  const playwrightInstalled = await (deps?.isPlaywrightAvailable ?? isPlaywrightAvailable)();
+  const { activeAccount, accounts } = await (deps?.listAccounts ?? listAccounts)(homeDir);
+
+  return buildAuthListResult({
+    ready: Boolean(chromePath && playwrightInstalled),
+    chromePath,
+    playwrightInstalled,
+    activeAccount,
+    accounts,
+  });
+}
+
+/**
+ * Switch the active saved account alias in `config.json`.
+ */
+export async function runAuthUse(opts = {}, deps = {}) {
+  const homeDir = getHomeDir(opts, deps);
+  let account;
+  try {
+    account = validateAccountName(opts?.account);
+    const config = await (deps?.useAccount ?? useAccount)(homeDir, account);
+    return {
+      status: 'ok',
+      account,
+      activeAccount: config.activeAccount,
+      error: null,
+    };
+  } catch (err) {
+    return {
+      status: 'error',
+      account: account ?? opts?.account ?? null,
+      activeAccount: null,
+      error: err?.message ?? String(err),
+    };
+  }
+}
+
+/**
+ * Launch a persistent Playwright context for the target account and verify live Gemini auth state.
+ */
+export async function runAuthStatus(opts = {}, deps = {}) {
+  const env = getEnv(opts, deps);
+  const homeDir = getHomeDir(opts, deps);
+
+  let account;
+  try {
+    account = await resolveAccountFromConfig(opts, homeDir, deps, 'default');
+  } catch (err) {
+    return {
+      status: 'error',
+      account: opts?.account ?? null,
+      state: null,
+      emailHint: null,
+      url: null,
+      actionRequired: null,
+      error: err.message,
+    };
+  }
+
+  const envCheck = await checkPlaywrightAndChrome(env, deps);
+  if (!envCheck.ok) {
+    return {
+      status: 'error',
+      account,
+      state: null,
+      emailHint: null,
+      url: null,
+      actionRequired: envCheck.actionRequired,
+      error: envCheck.error,
+    };
+  }
+
+  const lockFn = deps?.withAccountLock ?? withAccountLock;
+  const inspectFn = deps?.inspectAuthState ?? inspectAuthState;
+  const profileDir = getProfileDir(homeDir, account);
+
+  try {
+    return await lockFn(homeDir, account, { command: 'auth status' }, async () =>
+      withPlaywrightPage(deps, { profileDir, headed: Boolean(opts?.headed) }, async (page) => {
+        await page.goto(GEMINI_URL, { waitUntil: 'domcontentloaded' });
+        const auth = await inspectFn(page);
+        const url = auth?.url ?? safePageUrl(page);
+
+        if (auth?.state === 'ready') {
+          return {
+            status: 'ok',
+            account,
+            state: 'ready',
+            emailHint: auth.emailHint ?? null,
+            url,
+            actionRequired: null,
+            error: null,
+          };
+        }
+
+        if (auth?.state === 'challenge_required') {
+          return {
+            status: 'challenge_required',
+            account,
+            state: 'challenge_required',
+            emailHint: null,
+            url,
+            actionRequired: `Verification challenge detected for account "${account}". Run auth login --account ${account} to complete verification in Chrome.`,
+            error: 'Verification challenge required.',
+          };
+        }
+
+        return {
+          status: 'auth_required',
+          account,
+          state: auth?.state ?? 'auth_required',
+          emailHint: null,
+          url,
+          actionRequired: `Account "${account}" is not signed in. Run auth login --account ${account}.`,
+          error: 'Authentication required.',
+        };
+      }),
+    );
+  } catch (err) {
+    return {
+      status: 'error',
+      account,
+      state: null,
+      emailHint: null,
+      url: null,
+      actionRequired: null,
+      error: err?.message ?? String(err),
+    };
+  }
+}
+
+/**
+ * Acquire the per-account lock and remove an account's metadata and isolated browser profile directory.
+ */
+export async function runAuthRemove(opts = {}, deps = {}) {
+  const homeDir = getHomeDir(opts, deps);
+  let account;
+  try {
+    account = validateAccountName(opts?.account);
+  } catch (err) {
+    return {
+      status: 'error',
+      removed: null,
+      activeAccount: null,
+      error: err.message,
+    };
+  }
+
+  if (opts?.yes === false) {
+    return {
+      status: 'error',
+      removed: null,
+      activeAccount: null,
+      error: `Account removal for "${account}" was cancelled (--yes=false).`,
+    };
+  }
+
+  const lockFn = deps?.withAccountLock ?? withAccountLock;
+  const removeFn = deps?.removeAccount ?? removeAccount;
+
+  try {
+    return await lockFn(homeDir, account, { command: 'auth remove' }, async () => {
+      const removed = await removeFn(homeDir, account);
+      return {
+        status: 'ok',
+        removed: removed.removed,
+        activeAccount: removed.activeAccount,
+        error: null,
+      };
+    });
+  } catch (err) {
+    return {
+      status: 'error',
+      removed: null,
+      activeAccount: null,
+      error: err?.message ?? String(err),
+    };
+  }
+}
+
+function buildGenerateFailure(fields) {
+  return buildResult({
+    backend: 'playwright',
+    files: [],
+    replyText: '',
+    actionRequired: null,
+    error: null,
+    ...fields,
+  });
+}
+
+/**
+ * Execute the canonical 7-step Gemini web media generation workflow under an exclusive account lock.
+ */
+export async function runGenerate(opts = {}, deps = {}) {
+  const env = getEnv(opts, deps);
+  const homeDir = getHomeDir(opts, deps);
+  const log = deps?.log ?? defaultLog;
+
+  const target = opts?.target;
+  if (!VALID_TARGETS.includes(target)) {
+    return buildGenerateFailure({
+      status: 'error',
+      account: opts?.account ?? null,
+      target: target ?? null,
+      prompt: typeof opts?.prompt === 'string' ? opts.prompt : '',
+      error: `Invalid target "${target}"; expected one of: ${VALID_TARGETS.join(', ')}`,
+    });
+  }
+
+  let account = null;
+  try {
+    account = await resolveAccountFromConfig(opts, homeDir, deps, 'default');
+  } catch (err) {
+    return buildGenerateFailure({
+      status: 'error',
+      account: opts?.account ?? null,
+      target,
+      prompt: typeof opts?.prompt === 'string' ? opts.prompt : '',
+      error: err.message,
+    });
+  }
+
+  let prompt = '';
+  try {
+    prompt = await resolvePromptInput(
+      {
+        prompt: opts?.prompt,
+        'prompt-file': opts?.promptFile ?? opts?.['prompt-file'],
+      },
+      {
+        readFileSync: deps?.readFileSync,
+        readStdin: deps?.readStdin,
+      },
+    );
+  } catch (err) {
+    return buildGenerateFailure({
+      status: 'error',
+      account,
+      target,
+      prompt: '',
+      error: err.message,
+    });
+  }
+
+  if (opts?.backend !== undefined && opts.backend !== 'auto' && opts.backend !== 'playwright') {
+    return buildGenerateFailure({
+      status: 'error',
+      backend: opts.backend,
+      account,
+      target,
+      prompt,
+      error: `Backend "${opts.backend}" is not executed by the local Playwright CLI.`,
+    });
+  }
+
+  const outputDir = opts?.outputDir ?? opts?.['output-dir'];
+  const output = opts?.output;
+  if (outputDir !== undefined && output !== undefined) {
+    return buildGenerateFailure({
+      status: 'error',
+      account,
+      target,
+      prompt,
+      error: 'Options --output-dir and --output are mutually exclusive',
+    });
+  }
+
+  let timeoutMs;
+  try {
+    timeoutMs = resolveTimeoutMs(opts, DEFAULT_TIMEOUTS_SEC[target]);
+  } catch (err) {
+    return buildGenerateFailure({
+      status: 'error',
+      account,
+      target,
+      prompt,
+      error: err.message,
+    });
+  }
+
+  const envCheck = await checkPlaywrightAndChrome(env, deps);
+  if (!envCheck.ok) {
+    return buildGenerateFailure({
+      status: 'error',
+      account,
+      target,
+      prompt,
+      actionRequired: envCheck.actionRequired,
+      error: envCheck.error,
+    });
+  }
+
+  const lockFn = deps?.withAccountLock ?? withAccountLock;
+  const inspectFn = deps?.inspectAuthState ?? inspectAuthState;
+  const ensureNewChatFn = deps?.ensureNewChat ?? ensureNewChat;
+  const selectToolFn = deps?.selectCreationTool ?? selectCreationTool;
+  const submitPromptFn = deps?.submitVerbatimPrompt ?? submitVerbatimPrompt;
+  const waitGenFn = deps?.waitForGenerationResult ?? waitForGenerationResult;
+  const downloadFn = deps?.downloadGeneratedMedia ?? downloadGeneratedMedia;
+
+  const profileDir = getProfileDir(homeDir, account);
+  const diagnosticsDir = getDiagnosticsDir(homeDir);
+  const cwd = opts?.cwd ?? process.cwd();
+
+  try {
+    return await lockFn(homeDir, account, { command: `generate:${target}` }, async () =>
+      withPlaywrightPage(deps, { profileDir, headed: Boolean(opts?.headed) }, async (page) => {
+        let lastUrl = null;
+        try {
+          log(`Opening ${GEMINI_URL} for account "${account}"...`);
+          await page.goto(GEMINI_URL, { waitUntil: 'domcontentloaded' });
+          lastUrl = safePageUrl(page);
+
+          const auth = await inspectFn(page);
+          lastUrl = auth?.url ?? safePageUrl(page) ?? lastUrl;
+
+          if (auth?.state === 'challenge_required') {
+            return buildGenerateFailure({
+              status: 'challenge_required',
+              account,
+              target,
+              prompt,
+              chatUrl: lastUrl,
+              actionRequired: `Verification challenge detected for account "${account}". Run auth login --account ${account} to complete verification in Chrome.`,
+              error: 'Verification challenge required.',
+            });
+          }
+
+          if (auth?.state !== 'ready') {
+            return buildGenerateFailure({
+              status: 'auth_required',
+              account,
+              target,
+              prompt,
+              chatUrl: lastUrl,
+              actionRequired: `Account "${account}" is not signed in. Run auth login --account ${account}.`,
+              error: 'Authentication required.',
+            });
+          }
+
+          log('Ensuring a clean New Chat...');
+          await ensureNewChatFn(page);
+          lastUrl = safePageUrl(page) ?? lastUrl;
+
+          log(`Selecting "${target}" creation tool...`);
+          const toolRes = await selectToolFn(page, target);
+          if (!toolRes?.ok) {
+            if (toolRes?.status === 'ui_changed') {
+              await captureDiagnosticsSafely(deps, page, diagnosticsDir, `generate-${target}-ui-changed`);
+              return buildGenerateFailure({
+                status: 'ui_changed',
+                account,
+                target,
+                prompt,
+                chatUrl: safePageUrl(page) ?? lastUrl,
+                actionRequired: `Gemini UI changed while selecting "${target}". Inspect diagnostics in ${diagnosticsDir}.`,
+                error: toolRes.error ?? 'Gemini UI changed.',
+              });
+            }
+
+            return buildGenerateFailure({
+              status: 'tool_unavailable',
+              account,
+              target,
+              prompt,
+              chatUrl: safePageUrl(page) ?? lastUrl,
+              actionRequired: `Creation tool "${target}" is unavailable for account "${account}".`,
+              error: toolRes?.error ?? `Creation tool "${target}" is unavailable.`,
+            });
+          }
+
+          log('Submitting prompt verbatim...');
+          await submitPromptFn(page, prompt);
+
+          log(`Waiting for ${target} generation...`);
+          const genRes = await waitGenFn(page, {
+            target,
+            timeoutMs,
+            pollMs: opts?.pollMs,
+          });
+          lastUrl = genRes?.chatUrl || safePageUrl(page) || lastUrl;
+
+          if (genRes?.status === 'quota_exceeded') {
+            return buildGenerateFailure({
+              status: 'quota_exceeded',
+              account,
+              target,
+              prompt,
+              chatUrl: lastUrl,
+              replyText: genRes.replyText ?? '',
+              actionRequired: 'Account quota exceeded. Switch accounts with auth use or retry later.',
+              error: genRes.error ?? 'Quota exceeded.',
+            });
+          }
+
+          if (genRes?.status === 'policy_refused') {
+            return buildGenerateFailure({
+              status: 'policy_refused',
+              account,
+              target,
+              prompt,
+              chatUrl: lastUrl,
+              replyText: genRes.replyText ?? '',
+              actionRequired: 'Gemini refused the prompt due to safety or content policy.',
+              error: genRes.error ?? 'Generation refused by safety/content policy.',
+            });
+          }
+
+          if (genRes?.status === 'timeout') {
+            await captureDiagnosticsSafely(deps, page, diagnosticsDir, `generate-${target}-timeout`);
+            return buildGenerateFailure({
+              status: 'timeout',
+              account,
+              target,
+              prompt,
+              chatUrl: lastUrl,
+              replyText: genRes.replyText ?? '',
+              actionRequired: 'Generation timed out. Check chatUrl in browser to see if generation finished.',
+              error: genRes.error ?? 'Timed out waiting for generation.',
+            });
+          }
+
+          if (genRes?.status !== 'ready') {
+            return buildGenerateFailure({
+              status: 'error',
+              account,
+              target,
+              prompt,
+              chatUrl: lastUrl,
+              replyText: genRes?.replyText ?? '',
+              error: genRes?.error ?? 'Generation did not produce downloadable media.',
+            });
+          }
+
+          log('Downloading generated media...');
+          const files = await downloadFn(page, {
+            target,
+            outputDir,
+            output,
+            cwd,
+            now: opts?.now,
+          });
+
+          return buildResult({
+            status: 'ok',
+            backend: 'playwright',
+            account,
+            target,
+            prompt,
+            chatUrl: lastUrl,
+            files,
+            replyText: genRes.replyText ?? '',
+            actionRequired: null,
+            error: null,
+          });
+        } catch (err) {
+          return buildGenerateFailure({
+            status: 'error',
+            account,
+            target,
+            prompt,
+            chatUrl: safePageUrl(page) ?? lastUrl,
+            error: err?.message ?? String(err),
+          });
+        }
+      }),
+    );
+  } catch (err) {
+    return buildGenerateFailure({
+      status: 'error',
+      account,
+      target,
+      prompt,
+      error: err?.message ?? String(err),
+    });
+  }
+}
+
+/**
+ * Capture a baseline snapshot of `downloadDir` and optionally write it as JSON to `outFile`.
+ */
+export async function runDownloadsSnapshot(opts = {}, deps = {}) {
+  const env = getEnv(opts, deps);
+  try {
+    const downloadDir =
+      opts?.downloadDir ??
+      opts?.['download-dir'] ??
+      (deps?.resolveDownloadDir ?? resolveDownloadDir)(env);
+
+    const snapshot = await (deps?.snapshotDownloadDir ?? snapshotDownloadDir)(downloadDir);
+    const outFile = opts?.outFile ?? opts?.output;
+
+    if (typeof outFile === 'string' && outFile.trim().length > 0) {
+      const resolvedPath = path.resolve(opts?.cwd ?? process.cwd(), outFile);
+      await fs.promises.mkdir(path.dirname(resolvedPath), { recursive: true });
+      await fs.promises.writeFile(resolvedPath, `${JSON.stringify(snapshot, null, 2)}\n`, 'utf8');
+      return {
+        status: 'ok',
+        snapshot,
+        snapshotPath: resolvedPath,
+      };
+    }
+
+    return {
+      status: 'ok',
+      snapshot,
+    };
+  } catch (err) {
+    return {
+      status: 'error',
+      error: err?.message ?? String(err),
+    };
+  }
+}
+
+/**
+ * Wait for newly completed downloads relative to a snapshot and copy or move them to the target output path.
+ */
+export async function runDownloadsCollect(opts = {}, deps = {}) {
+  const target = opts?.target;
+  if (!VALID_TARGETS.includes(target)) {
+    return {
+      status: 'error',
+      files: [],
+      error: `Invalid target "${target}"; expected one of: ${VALID_TARGETS.join(', ')}`,
+    };
+  }
+
+  const outputDir = opts?.outputDir ?? opts?.['output-dir'];
+  const output = opts?.output;
+  if (outputDir !== undefined && output !== undefined) {
+    return {
+      status: 'error',
+      files: [],
+      error: 'Options --output-dir and --output are mutually exclusive',
+    };
+  }
+
+  let timeoutMs;
+  let minFiles;
+  try {
+    timeoutMs = resolveTimeoutMs(opts, DEFAULT_COLLECT_TIMEOUT_SEC);
+    const rawMinFiles = opts?.minFiles ?? opts?.['min-files'];
+    minFiles = rawMinFiles !== undefined ? parsePositiveInt(rawMinFiles, 'minFiles') : 1;
+  } catch (err) {
+    return {
+      status: 'error',
+      files: [],
+      error: err.message,
+    };
+  }
+
+  let snapshot = null;
+  try {
+    if (opts?.snapshot && typeof opts.snapshot === 'object') {
+      snapshot = opts.snapshot;
+    } else {
+      const snapPath = opts?.snapshotPath ?? (typeof opts?.snapshot === 'string' ? opts.snapshot : null);
+      if (!snapPath) {
+        return {
+          status: 'error',
+          files: [],
+          error: 'Missing snapshot: provide --snapshot <file> or snapshot object.',
+        };
+      }
+      const resolvedSnapPath = path.resolve(opts?.cwd ?? process.cwd(), snapPath);
+      const raw = await fs.promises.readFile(resolvedSnapPath, 'utf8');
+      snapshot = JSON.parse(raw);
+    }
+  } catch (err) {
+    return {
+      status: 'error',
+      files: [],
+      error: err?.message ?? String(err),
+    };
+  }
+
+  let sourcePaths;
+  try {
+    sourcePaths = await (deps?.waitForNewDownloads ?? waitForNewDownloads)(snapshot, {
+      timeoutMs,
+      pollMs: opts?.pollMs,
+      settleMs: opts?.settleMs,
+      minFiles,
+    });
+  } catch (err) {
+    const message = err?.message ?? String(err);
+    return {
+      status: /timeout/i.test(message) ? 'timeout' : 'error',
+      files: [],
+      error: message,
+    };
+  }
+
+  try {
+    const files = await (deps?.collectDownloadedFiles ?? collectDownloadedFiles)(sourcePaths, {
+      target,
+      outputDir,
+      output,
+      mode: opts?.mode ?? 'copy',
+      cwd: opts?.cwd,
+      now: opts?.now,
+    });
+    return {
+      status: 'ok',
+      files,
+      error: null,
+    };
+  } catch (err) {
+    return {
+      status: 'error',
+      files: [],
+      error: err?.message ?? String(err),
+    };
+  }
+}
