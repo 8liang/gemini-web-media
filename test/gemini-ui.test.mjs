@@ -125,16 +125,99 @@ function makeLocator(getElements) {
   return build(null);
 }
 
-function flattenTree(elements) {
+function flattenTreeWithAncestors(elements, ancestors = []) {
   const result = [];
   for (const el of elements) {
     if (!el || el.visible === false) continue;
-    result.push(el);
+    result.push({ el, ancestors });
     if (Array.isArray(el.children) && el.children.length > 0) {
-      result.push(...flattenTree(el.children));
+      result.push(...flattenTreeWithAncestors(el.children, [...ancestors, el]));
     }
   }
   return result;
+}
+
+function flattenTree(elements) {
+  return flattenTreeWithAncestors(elements).map((entry) => entry.el);
+}
+
+function getElementAttr(el, attrName) {
+  if (!el) return null;
+  if (attrName === 'aria-label') return el.ariaLabel ?? el.name ?? el.attributes?.['aria-label'] ?? null;
+  if (attrName === 'role') return el.role ?? el.attributes?.role ?? null;
+  if (attrName === 'alt') return el.alt ?? el.attributes?.alt ?? null;
+  return el.attributes?.[attrName] ?? el[attrName] ?? null;
+}
+
+function matchesSimpleSelector(el, token) {
+  if (!token) return false;
+  if (el.selectors?.includes(token)) return true;
+
+  let rest = token;
+  const tagMatch = rest.match(/^([a-zA-Z0-9_-]+)/);
+  if (tagMatch) {
+    const expectedTag = tagMatch[1];
+    if (el.tag !== expectedTag) return false;
+    rest = rest.slice(expectedTag.length);
+  }
+
+  while (rest.length > 0) {
+    if (rest.startsWith('.')) {
+      const clsMatch = rest.match(/^\.([a-zA-Z0-9_-]+)/);
+      if (!clsMatch) return false;
+      const cls = clsMatch[1];
+      const classes = String(el.className ?? el.attributes?.class ?? '').split(/\s+/);
+      if (!classes.includes(cls)) return false;
+      rest = rest.slice(clsMatch[0].length);
+      continue;
+    }
+
+    const attrMatch = rest.match(/^\[([a-zA-Z0-9_-]+)(?:(\*?=)"([^"]*)"(?:\s+(i))?)?\]/);
+    if (!attrMatch) return false;
+    const [, attrName, op, expectedVal, caseFlag] = attrMatch;
+    const actualRaw = getElementAttr(el, attrName);
+    if (actualRaw === null || actualRaw === undefined) return false;
+    if (op) {
+      const actual = caseFlag ? String(actualRaw).toLowerCase() : String(actualRaw);
+      const expected = caseFlag ? expectedVal.toLowerCase() : expectedVal;
+      if (op === '=' && actual !== expected) return false;
+      if (op === '*=' && !actual.includes(expected)) return false;
+    }
+    rest = rest.slice(attrMatch[0].length);
+  }
+
+  return true;
+}
+
+function matchSelector(elements, selector) {
+  const parts = selector.split(',').map((s) => s.trim()).filter(Boolean);
+  const out = [];
+  for (const { el, ancestors } of flattenTreeWithAncestors(elements)) {
+    if (el.visible === false) continue;
+    const matched = parts.some((part) => {
+      if (el.selectors?.includes(part)) return true;
+      const tokens = part.match(/(?:[^\s\[]+|\[[^\]]*\])+/g) ?? [];
+      if (tokens.length === 0) return false;
+      if (!matchesSimpleSelector(el, tokens[tokens.length - 1])) return false;
+      if (tokens.length === 1) return true;
+      let ancestorIdx = ancestors.length - 1;
+      for (let t = tokens.length - 2; t >= 0; t -= 1) {
+        let found = false;
+        while (ancestorIdx >= 0) {
+          if (matchesSimpleSelector(ancestors[ancestorIdx], tokens[t])) {
+            found = true;
+            ancestorIdx -= 1;
+            break;
+          }
+          ancestorIdx -= 1;
+        }
+        if (!found) return false;
+      }
+      return true;
+    });
+    if (matched) out.push(el);
+  }
+  return out;
 }
 
 function matchName(candidate, expected, exact = false) {
@@ -151,28 +234,6 @@ function matchRole(elements, role, opts = {}) {
     if (el.role !== role) return false;
     return matchName(el.name ?? el.ariaLabel ?? el.text ?? '', opts.name, opts.exact);
   });
-}
-
-function matchSelector(elements, selector) {
-  const parts = selector.split(',').map((s) => s.trim());
-  const out = [];
-  for (const el of flattenTree(elements)) {
-    if (el.visible === false) continue;
-    const matched = parts.some((part) => {
-      if (part === 'body') return el.tag === 'body';
-      if (part === 'img' || part.endsWith(' img')) return el.tag === 'img';
-      if (part === 'video' || part.endsWith(' video')) return el.tag === 'video';
-      if (part === 'audio' || part.endsWith(' audio')) return el.tag === 'audio';
-      if (part === 'user-query') return el.tag === 'user-query';
-      if (part === 'model-response') return el.tag === 'model-response';
-      if (part === '[role="menu"]' && el.role === 'menu') return true;
-      if (el.tag === part) return true;
-      if (el.selectors?.includes(part)) return true;
-      return false;
-    });
-    if (matched) out.push(el);
-  }
-  return out;
 }
 
 function createFakePage(initial = {}) {
@@ -558,6 +619,7 @@ test('pure classifiers: classifyPageState, classifyResponseOutcome, parseAccount
   assert.equal(isChatClean({ url: 'https://gemini.google.com/u/1/app/', turnCount: 0 }), true);
   assert.equal(isChatClean({ url: 'https://gemini.google.com/app/c12345', turnCount: 0 }), false);
   assert.equal(isChatClean({ url: 'https://gemini.google.com/app', turnCount: 1 }), false);
+  assert.equal(isChatClean({ url: 'https://gemini.google.com/app', turnCount: -1 }), false);
 });
 
 test('gemini-ui: inspectAuthState and ensureNewChat check auth and reset dirty chats', async () => {
@@ -729,7 +791,7 @@ test('gemini-ui: selectCreationTool handles direct tool, More tools submenu, too
       },
     ],
   });
-  const uiChangedRes = await selectCreationTool(pageNoChip, 'video');
+  const uiChangedRes = await selectCreationTool(pageNoChip, 'video', { settleMs: 0 });
   assert.equal(uiChangedRes.ok, false);
   assert.equal(uiChangedRes.status, 'ui_changed');
   assert.equal(composerUiChanged.filledCalls ?? 0, 0);
@@ -1039,4 +1101,196 @@ test('gemini-ui: captureDiagnostics writes read-only ariaSnapshot and PNG screen
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('gemini-ui: decorative avatar img or generic Play button in text-only model-response fails fast instead of timing out', async () => {
+  const avatarTextPage = createFakePage({
+    url: 'https://gemini.google.com/app/chat-avatar-text',
+    elements: [
+      {
+        tag: 'model-response',
+        text: 'I can explain that instead.',
+        children: [
+          { tag: 'img', visible: true, attributes: { alt: 'Gemini avatar' } },
+          { tag: 'message-content', text: 'I can explain that instead.' },
+        ],
+      },
+    ],
+  });
+  const avatarRes = await waitForGenerationResult(avatarTextPage, {
+    target: 'image',
+    timeoutMs: 300,
+    pollMs: 10,
+  });
+  assert.equal(avatarRes.status, 'error');
+  assert.equal(avatarRes.chatUrl, 'https://gemini.google.com/app/chat-avatar-text');
+  assert.match(avatarRes.error ?? '', /text-only/i);
+
+  const genericPlayTextPage = createFakePage({
+    url: 'https://gemini.google.com/app/chat-play-text',
+    elements: [
+      {
+        tag: 'model-response',
+        text: 'Here are the lyrics you requested.',
+        children: [
+          {
+            tag: 'button',
+            role: 'button',
+            name: 'Play',
+            ariaLabel: 'Play',
+            visible: true,
+          },
+        ],
+      },
+    ],
+  });
+  const playRes = await waitForGenerationResult(genericPlayTextPage, {
+    target: 'music',
+    timeoutMs: 300,
+    pollMs: 10,
+  });
+  assert.equal(playRes.status, 'error');
+  assert.equal(playRes.chatUrl, 'https://gemini.google.com/app/chat-play-text');
+
+  const realMusicPage = createFakePage({
+    url: 'https://gemini.google.com/app/chat-real-music',
+    elements: [
+      {
+        tag: 'model-response',
+        text: 'Generated music track.',
+        children: [
+          {
+            tag: 'div',
+            attributes: { 'data-test-id': 'music-player' },
+            visible: true,
+            children: [
+              {
+                tag: 'button',
+                role: 'button',
+                name: 'Play',
+                ariaLabel: 'Play',
+                visible: true,
+              },
+            ],
+          },
+          { role: 'button', name: 'Download', visible: true },
+        ],
+      },
+    ],
+  });
+  const realMusicRes = await waitForGenerationResult(realMusicPage, {
+    target: 'music',
+    timeoutMs: 200,
+    pollMs: 10,
+  });
+  assert.equal(realMusicRes.status, 'ready');
+});
+
+test('gemini-ui: inspectAuthState, ensureNewChat, selectCreationTool, and submitVerbatimPrompt honor explicit opts timing without waitForTimeout/waitForLoadState', async () => {
+  // 1. inspectAuthState waits up to loadTimeoutMs for delayed hydration even when page omits waitForLoadState.
+  const hydratingPage = createFakePage({
+    url: 'https://gemini.google.com/app',
+    bodyText: 'Loading...',
+    elements: [],
+  });
+  setTimeout(() => {
+    hydratingPage.setBodyText('Ask Gemini');
+    hydratingPage.setElements([
+      { role: 'textbox', name: 'Ask Gemini', ariaLabel: 'Ask Gemini' },
+      { role: 'button', name: 'Google Account: Alice (alice@example.com)', ariaLabel: 'Google Account: Alice (alice@example.com)' },
+    ]);
+  }, 15);
+  const authRes = await inspectAuthState(hydratingPage, { loadTimeoutMs: 150, pollMs: 5 });
+  assert.deepEqual(authRes, {
+    state: 'ready',
+    emailHint: 'alice@example.com',
+    url: 'https://gemini.google.com/app',
+  });
+
+  // 2. ensureNewChat polls settleMs after clicking New chat even when page omits waitForTimeout.
+  const asyncNewChatPage = createFakePage({
+    url: 'https://gemini.google.com/app/old-1',
+    elements: [
+      { role: 'textbox', name: 'Ask Gemini' },
+      { tag: 'model-response', text: 'Old turn' },
+      {
+        role: 'button',
+        name: 'New chat',
+        onClick() {
+          setTimeout(() => {
+            asyncNewChatPage.setUrl('https://gemini.google.com/app');
+            asyncNewChatPage.setElements([{ role: 'textbox', name: 'Ask Gemini' }]);
+          }, 15);
+        },
+      },
+    ],
+  });
+  await ensureNewChat(asyncNewChatPage, { settleMs: 150, loadTimeoutMs: 50, pollMs: 5 });
+  assert.equal(asyncNewChatPage.url(), 'https://gemini.google.com/app');
+  assert.equal(asyncNewChatPage.getGotoCalls().length, 0);
+
+  // 3. ensureNewChat polls loadTimeoutMs after goto() even when page omits waitForLoadState.
+  const asyncGotoPage = createFakePage({
+    url: 'https://gemini.google.com/app/stuck-2',
+    elements: [{ tag: 'user-query', text: 'old' }],
+    onGoto(_url, st) {
+      setTimeout(() => {
+        st.elements = [{ role: 'textbox', name: 'Ask Gemini' }];
+      }, 15);
+    },
+  });
+  await ensureNewChat(asyncGotoPage, { settleMs: 20, loadTimeoutMs: 150, pollMs: 5 });
+  assert.deepEqual(asyncGotoPage.getGotoCalls(), [GEMINI_URL]);
+
+  // 4. selectCreationTool honors settleMs/pollMs when chip mounts asynchronously without page.waitForTimeout.
+  const composerAsyncChip = { role: 'textbox', name: 'Ask Gemini', value: '' };
+  const asyncChipPage = createFakePage({
+    elements: [
+      composerAsyncChip,
+      {
+        role: 'button',
+        name: 'Tools',
+        onClick() {
+          asyncChipPage.setElements([
+            composerAsyncChip,
+            { role: 'button', name: 'Tools' },
+            {
+              role: 'menuitem',
+              name: 'Create image',
+              onClick() {
+                setTimeout(() => {
+                  asyncChipPage.setElements([
+                    composerAsyncChip,
+                    { role: 'button', name: 'Tools' },
+                    { role: 'button', name: 'Deselect Create image', ariaLabel: 'Deselect Create image' },
+                  ]);
+                }, 15);
+              },
+            },
+          ]);
+        },
+      },
+    ],
+  });
+  assert.deepEqual(await selectCreationTool(asyncChipPage, 'image', { settleMs: 150, pollMs: 5 }), { ok: true });
+
+  // 5. submitVerbatimPrompt honors settleMs/pollMs while Send enables asynchronously without page.waitForTimeout.
+  let asyncSendClicks = 0;
+  const sendBtn = {
+    role: 'button',
+    name: 'Send',
+    disabled: true,
+    onClick() {
+      asyncSendClicks += 1;
+    },
+  };
+  const asyncSendComposer = { role: 'textbox', name: 'Ask Gemini', value: '' };
+  const asyncSendPage = createFakePage({
+    elements: [asyncSendComposer, sendBtn],
+  });
+  setTimeout(() => {
+    sendBtn.disabled = false;
+  }, 15);
+  await submitVerbatimPrompt(asyncSendPage, 'hello world', { settleMs: 150, pollMs: 5 });
+  assert.equal(asyncSendClicks, 1);
 });

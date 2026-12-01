@@ -19,6 +19,26 @@ const COMPOSER_FALLBACK_SELECTOR =
 const MENU_CONTAINER_SELECTOR = '[role="menu"], [role="listbox"], .cdk-overlay-pane';
 const COMPOSER_CONTAINER_SELECTOR =
   'input-area, .input-area, [class*="composer" i], [class*="input-area" i], [data-testid*="composer" i]';
+const IMAGE_MEDIA_SELECTOR =
+  'generated-image img, single-image img, [data-testid*="generated"] img, [data-test-id*="generated"] img, img[alt*="Generated" i], img[alt*="生成"]';
+const VIDEO_MEDIA_SELECTOR = 'video, [data-testid*="video"] video, [data-test-id*="video"] video';
+const MUSIC_MEDIA_SELECTOR = [
+  'audio',
+  '[data-testid*="audio"]',
+  '[data-test-id*="audio"]',
+  '[data-testid*="music"] button[aria-label*="Play" i]',
+  '[data-test-id*="music"] button[aria-label*="Play" i]',
+  '[data-testid*="music"] button[aria-label*="播放"]',
+  '[data-test-id*="music"] button[aria-label*="播放"]',
+  '[data-testid*="audio"] button[aria-label*="Play" i]',
+  '[data-test-id*="audio"] button[aria-label*="Play" i]',
+  '[data-testid*="audio"] button[aria-label*="播放"]',
+  '[data-test-id*="audio"] button[aria-label*="播放"]',
+  '[aria-label*="music player" i]',
+  '[aria-label*="audio player" i]',
+  '[aria-label*="音乐播放器"]',
+  '[aria-label*="音频播放器"]',
+].join(', ');
 
 const DEFAULT_GENERATION_TIMEOUT_MS = 180_000;
 const DEFAULT_POLL_MS = 500;
@@ -124,7 +144,7 @@ export function parseAccountHint(ariaLabel) {
  */
 export function isChatClean(obs) {
   const turnCount = Number(obs?.turnCount ?? 0);
-  if (!Number.isFinite(turnCount) || turnCount > 0) {
+  if (!Number.isFinite(turnCount) || turnCount !== 0) {
     return false;
   }
   try {
@@ -340,23 +360,63 @@ async function probeAuthObservation(page) {
   };
 }
 
+function resolveNonNegativeMs(value, fallback, label = 'timeoutMs') {
+  if (value === undefined) return fallback;
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0) {
+    throw new Error(`Invalid ${label}: ${value}`);
+  }
+  return num;
+}
+
+function resolvePositiveMs(value, fallback, label = 'pollMs') {
+  if (value === undefined) return fallback;
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) {
+    throw new Error(`Invalid ${label}: ${value}`);
+  }
+  return num;
+}
+
+async function pollUntil(timeoutMs, pollMs, checkFn) {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    const result = await checkFn();
+    if (result) {
+      return result;
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      return null;
+    }
+    await delay(Math.min(pollMs, remaining));
+  }
+}
+
 /**
  * Inspect the current Gemini page to determine authentication/challenge readiness and visible account hint.
  */
-export async function inspectAuthState(page) {
+export async function inspectAuthState(page, opts = {}) {
+  const loadTimeoutMs = resolveNonNegativeMs(opts?.loadTimeoutMs ?? opts?.settleMs, 3000, 'loadTimeoutMs');
+  const pollMs = resolvePositiveMs(opts?.pollMs, 250, 'pollMs');
+
   let obs = await probeAuthObservation(page);
   let state = classifyPageState(obs);
 
   if (
-    typeof page.waitForLoadState === 'function' &&
+    loadTimeoutMs > 0 &&
     isGeminiAppUrl(obs.url) &&
     state === 'auth_required' &&
     !obs.hasSignInButton &&
     !obs.hasComposer
   ) {
-    const deadline = Date.now() + 3000;
+    const deadline = Date.now() + loadTimeoutMs;
     while (Date.now() < deadline) {
-      await delay(250);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        break;
+      }
+      await delay(Math.min(pollMs, remaining));
       obs = await probeAuthObservation(page);
       state = classifyPageState(obs);
       if (state !== 'auth_required' || obs.hasSignInButton) {
@@ -383,7 +443,11 @@ async function countConversationTurns(page) {
 /**
  * Ensure Gemini is on a clean New Chat before selecting a creation tool or entering a prompt.
  */
-export async function ensureNewChat(page) {
+export async function ensureNewChat(page, opts = {}) {
+  const settleMs = resolveNonNegativeMs(opts?.settleMs, 2000, 'settleMs');
+  const loadTimeoutMs = resolveNonNegativeMs(opts?.loadTimeoutMs, 3000, 'loadTimeoutMs');
+  const pollMs = resolvePositiveMs(opts?.pollMs, 150, 'pollMs');
+
   const initialClean = isChatClean({
     url: page.url(),
     turnCount: await countConversationTurns(page),
@@ -397,14 +461,11 @@ export async function ensureNewChat(page) {
   });
   if (newChatMatch && !(await isDisabled(newChatMatch.locator))) {
     await newChatMatch.locator.click();
-    if (typeof page.waitForTimeout === 'function') {
-      const deadline = Date.now() + 2000;
-      while (Date.now() < deadline) {
-        if (isChatClean({ url: page.url(), turnCount: await countConversationTurns(page) })) {
-          return;
-        }
-        await delay(150);
-      }
+    const cleaned = await pollUntil(settleMs, pollMs, async () =>
+      isChatClean({ url: page.url(), turnCount: await countConversationTurns(page) }),
+    );
+    if (cleaned) {
+      return;
     }
   }
 
@@ -413,18 +474,13 @@ export async function ensureNewChat(page) {
   }
 
   await page.goto(GEMINI_URL, { waitUntil: 'domcontentloaded' });
-  if (typeof page.waitForLoadState === 'function') {
-    const deadline = Date.now() + 3000;
-    while (Date.now() < deadline) {
-      if (
-        isChatClean({ url: page.url(), turnCount: await countConversationTurns(page) }) &&
-        (await findComposer(page))
-      ) {
-        break;
-      }
-      await delay(150);
-    }
-  }
+  await pollUntil(
+    loadTimeoutMs,
+    pollMs,
+    async () =>
+      isChatClean({ url: page.url(), turnCount: await countConversationTurns(page) }) &&
+      Boolean(await findComposer(page)),
+  );
 
   const finalClean = isChatClean({
     url: page.url(),
@@ -534,11 +590,13 @@ async function findActiveToolChip(page, target) {
  * Open the composer `+` / Tools menu, select the target media creation tool (checking `More tools` if needed),
  * and verify the active tool chip appears before touching the composer.
  */
-export async function selectCreationTool(page, target) {
+export async function selectCreationTool(page, target, opts = {}) {
   const targetNames = LOCATORS.targetTools[target];
   if (!targetNames) {
     throw new Error(`Invalid target "${target}"`);
   }
+  const settleMs = resolveNonNegativeMs(opts?.settleMs, 1500, 'settleMs');
+  const pollMs = resolvePositiveMs(opts?.pollMs, 100, 'pollMs');
 
   const toolsButtonMatch = await findByRolesAndNames(page, ['button'], LOCATORS.toolsMenuButton, {
     includeLabel: true,
@@ -593,16 +651,8 @@ export async function selectCreationTool(page, target) {
 
   await toolMatch.locator.click();
 
-  const chipWaitMs = typeof page.waitForTimeout === 'function' ? 1500 : 0;
-  const deadline = Date.now() + chipWaitMs;
-  while (true) {
-    if (await findActiveToolChip(page, target)) {
-      return { ok: true };
-    }
-    if (Date.now() >= deadline) {
-      break;
-    }
-    await delay(100);
+  if (await pollUntil(settleMs, pollMs, () => findActiveToolChip(page, target))) {
+    return { ok: true };
   }
 
   return {
@@ -615,10 +665,12 @@ export async function selectCreationTool(page, target) {
 /**
  * Fill the Gemini composer with the exact caller-supplied prompt and submit it without modification.
  */
-export async function submitVerbatimPrompt(page, prompt) {
+export async function submitVerbatimPrompt(page, prompt, opts = {}) {
   if (typeof prompt !== 'string' || prompt.trim().length === 0) {
     throw new Error('Prompt must be a non-empty string');
   }
+  const settleMs = resolveNonNegativeMs(opts?.settleMs, 1000, 'settleMs');
+  const pollMs = resolvePositiveMs(opts?.pollMs, 100, 'pollMs');
 
   const composer = await findComposer(page);
   if (!composer) {
@@ -641,20 +693,18 @@ export async function submitVerbatimPrompt(page, prompt) {
     }
   }
 
-  const sendWaitMs = typeof page.waitForTimeout === 'function' ? 1000 : 0;
-  const deadline = Date.now() + sendWaitMs;
-  while (true) {
+  const readySendButton = await pollUntil(settleMs, pollMs, async () => {
     const sendMatch = await findByRolesAndNames(page, ['button'], LOCATORS.sendButton, {
       includeLabel: true,
     });
     if (sendMatch && !(await isDisabled(sendMatch.locator))) {
-      await sendMatch.locator.click();
-      return;
+      return sendMatch.locator;
     }
-    if (Date.now() >= deadline) {
-      break;
-    }
-    await delay(100);
+    return null;
+  });
+  if (readySendButton) {
+    await readySendButton.click();
+    return;
   }
 
   if (typeof composer.press === 'function') {
@@ -722,7 +772,7 @@ async function findDownloadButtons(page) {
   return [];
 }
 
-async function detectGeneratedMedia(page, target, latestTurn) {
+async function detectGeneratedMedia(page, target, latestTurn, hasDownloadButton = false) {
   const scope = latestTurn ?? page;
   if (typeof scope.locator !== 'function') {
     return false;
@@ -730,14 +780,15 @@ async function detectGeneratedMedia(page, target, latestTurn) {
 
   let selector;
   if (target === 'image') {
-    selector = latestTurn
-      ? 'generated-image img, single-image img, img'
-      : 'generated-image img, single-image img, [data-testid*="generated-image"] img, img[alt*="Generated" i], img[alt*="生成"]';
+    selector =
+      latestTurn && hasDownloadButton ? `${IMAGE_MEDIA_SELECTOR}, img` : IMAGE_MEDIA_SELECTOR;
   } else if (target === 'video') {
-    selector = 'video, [data-testid*="video"] video';
+    selector = VIDEO_MEDIA_SELECTOR;
   } else {
     selector =
-      'audio, [data-testid*="audio"], [aria-label*="music" i], [aria-label*="audio" i], [aria-label*="音乐"], [aria-label*="音频"], button[aria-label*="Play" i], button[aria-label*="播放"]';
+      latestTurn && hasDownloadButton
+        ? `${MUSIC_MEDIA_SELECTOR}, button[aria-label*="Play" i], button[aria-label*="播放"]`
+        : MUSIC_MEDIA_SELECTOR;
   }
 
   const matches = await collectVisibleMatches(scope.locator(selector));
@@ -751,14 +802,15 @@ async function observeGenerationState(page, target) {
   const isGenerating = Boolean(stopMatch);
   const latestTurn = await getLatestModelTurn(page);
   const replyText = latestTurn ? (await readText(latestTurn)).trim() : '';
-  const hasMedia = await detectGeneratedMedia(page, target, latestTurn);
   const downloadButtons = await findDownloadButtons(page);
+  const hasDownloadButton = downloadButtons.length > 0;
+  const hasMedia = await detectGeneratedMedia(page, target, latestTurn, hasDownloadButton);
 
   return {
     isGenerating,
     replyText,
     hasMedia,
-    hasDownloadButton: downloadButtons.length > 0,
+    hasDownloadButton,
   };
 }
 
@@ -770,7 +822,12 @@ export async function waitForGenerationResult(page, opts) {
   if (!opts || typeof opts !== 'object') {
     throw new Error('Options object is required');
   }
-  const { target, timeoutMs = DEFAULT_GENERATION_TIMEOUT_MS, pollMs = DEFAULT_POLL_MS } = opts;
+  const {
+    target,
+    timeoutMs = DEFAULT_GENERATION_TIMEOUT_MS,
+    pollMs = DEFAULT_POLL_MS,
+    textOnlyConfirmPolls = 2,
+  } = opts;
   if (!LOCATORS.targetTools[target]) {
     throw new Error(`Invalid target "${target}"`);
   }
@@ -780,6 +837,10 @@ export async function waitForGenerationResult(page, opts) {
   if (!Number.isFinite(pollMs) || pollMs <= 0) {
     throw new Error(`Invalid pollMs: ${pollMs}`);
   }
+  const confirmPolls = Math.max(
+    1,
+    Math.floor(resolvePositiveMs(textOnlyConfirmPolls, 2, 'textOnlyConfirmPolls')),
+  );
 
   const deadline = Date.now() + timeoutMs;
   let lastReplyText = '';
@@ -822,8 +883,7 @@ export async function waitForGenerationResult(page, opts) {
 
     if (outcome === 'text_only' && obs.replyText.length > 0 && !obs.hasMedia) {
       textOnlyConfirms += 1;
-      const shouldConfirmOnce = typeof page.waitForTimeout === 'function' && deadline - Date.now() > 100;
-      if (!shouldConfirmOnce || textOnlyConfirms >= 2) {
+      if (textOnlyConfirms >= confirmPolls || deadline - Date.now() <= 0) {
         return {
           status: 'error',
           replyText: obs.replyText,
