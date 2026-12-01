@@ -608,6 +608,42 @@ test('pure classifiers: classifyPageState, classifyResponseOutcome, parseAccount
     }),
     'quota_exceeded',
   );
+  assert.equal(
+    classifyResponseOutcome({
+      hasMedia: false,
+      hasDownloadButton: false,
+      isGenerating: false,
+      replyText: 'Daily limit reached',
+    }),
+    'quota_exceeded',
+  );
+  assert.equal(
+    classifyResponseOutcome({
+      hasMedia: false,
+      hasDownloadButton: false,
+      isGenerating: false,
+      replyText: '您已达到配额上限',
+    }),
+    'quota_exceeded',
+  );
+  assert.equal(
+    classifyResponseOutcome({
+      hasMedia: false,
+      hasDownloadButton: false,
+      isGenerating: false,
+      replyText: 'Something went wrong. Please try again later.',
+    }),
+    'text_only',
+  );
+  assert.equal(
+    classifyResponseOutcome({
+      hasMedia: false,
+      hasDownloadButton: false,
+      isGenerating: false,
+      replyText: '发生错误，请稍后再试。',
+    }),
+    'text_only',
+  );
 
   assert.equal(parseAccountHint('Google Account: Alice (alice@example.com)'), 'alice@example.com');
   assert.equal(parseAccountHint('Google 账号：Alice (alice@example.com)'), 'alice@example.com');
@@ -854,6 +890,18 @@ test('gemini-ui: waitForGenerationResult handles ready, text_only, quota_exceede
   });
   const quotaRes = await waitForGenerationResult(quotaPage, { target: 'video', timeoutMs: 200, pollMs: 10 });
   assert.equal(quotaRes.status, 'quota_exceeded');
+
+  const transientErrorPage = createFakePage({
+    url: 'https://gemini.google.com/app/chat-transient',
+    elements: [{ tag: 'model-response', text: 'Something went wrong. Please try again later.' }],
+  });
+  const transientErrorRes = await waitForGenerationResult(transientErrorPage, {
+    target: 'image',
+    timeoutMs: 200,
+    pollMs: 10,
+  });
+  assert.equal(transientErrorRes.status, 'error');
+  assert.notEqual(transientErrorRes.status, 'quota_exceeded');
 
   const refusalPage = createFakePage({
     url: 'https://gemini.google.com/app/chat-refused',
@@ -1293,4 +1341,262 @@ test('gemini-ui: inspectAuthState, ensureNewChat, selectCreationTool, and submit
   }, 15);
   await submitVerbatimPrompt(asyncSendPage, 'hello world', { settleMs: 150, pollMs: 5 });
   assert.equal(asyncSendClicks, 1);
+});
+
+test('gemini-ui: selectCreationTool polls async + and More tools menus, blocks page-wide button fallback, and scopes active tool chip checks', async () => {
+  // 1. Delayed + menu mount and delayed More tools submenu mount both resolve via menu polling.
+  const composerAsyncMenu = { role: 'textbox', name: 'Ask Gemini', value: '' };
+  const asyncMenusPage = createFakePage({
+    elements: [
+      composerAsyncMenu,
+      {
+        role: 'button',
+        name: '+',
+        onClick() {
+          setTimeout(() => {
+            asyncMenusPage.setElements([
+              composerAsyncMenu,
+              { role: 'button', name: '+' },
+              {
+                role: 'menu',
+                children: [
+                  {
+                    role: 'menuitem',
+                    name: 'More tools',
+                    onClick() {
+                      setTimeout(() => {
+                        asyncMenusPage.setElements([
+                          composerAsyncMenu,
+                          { role: 'button', name: '+' },
+                          {
+                            role: 'menu',
+                            children: [
+                              {
+                                role: 'menuitem',
+                                name: 'Create music',
+                                onClick() {
+                                  asyncMenusPage.setElements([
+                                    composerAsyncMenu,
+                                    { role: 'button', name: '+' },
+                                    { role: 'button', name: 'Deselect Create music', ariaLabel: 'Deselect Create music' },
+                                  ]);
+                                },
+                              },
+                            ],
+                          },
+                        ]);
+                      }, 15);
+                    },
+                  },
+                ],
+              },
+            ]);
+          }, 15);
+        },
+      },
+    ],
+  });
+  assert.deepEqual(
+    await selectCreationTool(asyncMenusPage, 'music', { menuTimeoutMs: 150, settleMs: 150, pollMs: 5 }),
+    { ok: true },
+  );
+
+  // 2. When no MENU_CONTAINER_SELECTOR exists, findMenuAction must NOT fall back to page-wide suggestion buttons.
+  let starterPillClicked = false;
+  const noMenuContainerPage = createFakePage({
+    elements: [
+      { role: 'textbox', name: 'Ask Gemini', value: '' },
+      {
+        role: 'button',
+        name: 'Create image',
+        onClick() {
+          starterPillClicked = true;
+        },
+      },
+      {
+        role: 'button',
+        name: 'Tools',
+        onClick() {
+          // Tools click renders no menu container or menuitem; page-wide Create image pill must be ignored.
+        },
+      },
+    ],
+  });
+  const noMenuRes = await selectCreationTool(noMenuContainerPage, 'image', {
+    menuTimeoutMs: 20,
+    settleMs: 20,
+    pollMs: 5,
+  });
+  assert.equal(noMenuRes.ok, false);
+  assert.equal(noMenuRes.status, 'tool_unavailable');
+  assert.equal(starterPillClicked, false);
+
+  // 3. When COMPOSER_CONTAINER_SELECTOR exists, findActiveToolChip must inspect ONLY inside composer container(s).
+  const toolsBtnInComposer = {
+    role: 'button',
+    name: 'Tools',
+    onClick() {
+      scopedComposerPage.setElements([
+        {
+          tag: 'div',
+          className: 'input-area',
+          children: [
+            { role: 'textbox', name: 'Ask Gemini', value: '' },
+            { role: 'button', name: 'Tools' },
+            {
+              role: 'menu',
+              children: [
+                {
+                  role: 'menuitem',
+                  name: 'Create image',
+                  onClick() {
+                    // Chip intentionally omitted from composer; only external starter pill exists.
+                    scopedComposerPage.setElements([
+                      {
+                        tag: 'div',
+                        className: 'input-area',
+                        children: [
+                          { role: 'textbox', name: 'Ask Gemini', value: '' },
+                          { role: 'button', name: 'Tools' },
+                        ],
+                      },
+                      { role: 'button', name: 'Create image', attributes: { 'aria-pressed': 'true' } },
+                    ]);
+                  },
+                },
+              ],
+            },
+          ],
+        },
+        { role: 'button', name: 'Create image', attributes: { 'aria-pressed': 'true' } },
+      ]);
+    },
+  };
+  const scopedComposerPage = createFakePage({
+    elements: [
+      {
+        tag: 'div',
+        className: 'input-area',
+        children: [{ role: 'textbox', name: 'Ask Gemini', value: '' }, toolsBtnInComposer],
+      },
+      { role: 'button', name: 'Create image', attributes: { 'aria-pressed': 'true' } },
+    ],
+  });
+  const scopedFail = await selectCreationTool(scopedComposerPage, 'image', {
+    menuTimeoutMs: 50,
+    settleMs: 30,
+    pollMs: 5,
+  });
+  assert.equal(scopedFail.ok, false);
+  assert.equal(scopedFail.status, 'ui_changed');
+
+  // 3b. When active chip mounts inside COMPOSER_CONTAINER_SELECTOR, selectCreationTool succeeds.
+  const scopedPassPage = createFakePage({
+    elements: [
+      {
+        tag: 'div',
+        className: 'input-area',
+        children: [
+          { role: 'textbox', name: 'Ask Gemini', value: '' },
+          {
+            role: 'button',
+            name: 'Tools',
+            onClick() {
+              scopedPassPage.setElements([
+                {
+                  tag: 'div',
+                  className: 'input-area',
+                  children: [
+                    { role: 'textbox', name: 'Ask Gemini', value: '' },
+                    { role: 'button', name: 'Tools' },
+                    {
+                      role: 'menu',
+                      children: [
+                        {
+                          role: 'menuitem',
+                          name: 'Create image',
+                          onClick() {
+                            scopedPassPage.setElements([
+                              {
+                                tag: 'div',
+                                className: 'input-area',
+                                children: [
+                                  { role: 'textbox', name: 'Ask Gemini', value: '' },
+                                  { role: 'button', name: 'Tools' },
+                                  { role: 'button', name: 'Create image', attributes: { 'aria-pressed': 'true' } },
+                                ],
+                              },
+                            ]);
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ]);
+            },
+          },
+        ],
+      },
+      { role: 'button', name: 'Create image', attributes: { 'aria-pressed': 'true' } },
+    ],
+  });
+  assert.deepEqual(
+    await selectCreationTool(scopedPassPage, 'image', { menuTimeoutMs: 50, settleMs: 30, pollMs: 5 }),
+    { ok: true },
+  );
+
+  // 4. When no composer wrapper exists, findActiveToolChip excludes buttons inside suggestion containers.
+  const suggestionOnlyPage = createFakePage({
+    elements: [
+      { role: 'textbox', name: 'Ask Gemini', value: '' },
+      {
+        tag: 'div',
+        attributes: { 'data-test-id': 'suggestion-chips' },
+        children: [{ role: 'button', name: 'Create image', attributes: { 'aria-pressed': 'true' } }],
+      },
+      {
+        role: 'button',
+        name: 'Tools',
+        onClick() {
+          suggestionOnlyPage.setElements([
+            { role: 'textbox', name: 'Ask Gemini', value: '' },
+            {
+              tag: 'div',
+              attributes: { 'data-test-id': 'suggestion-chips' },
+              children: [{ role: 'button', name: 'Create image', attributes: { 'aria-pressed': 'true' } }],
+            },
+            { role: 'button', name: 'Tools' },
+            {
+              role: 'menu',
+              children: [
+                {
+                  role: 'menuitem',
+                  name: 'Create image',
+                  onClick() {
+                    suggestionOnlyPage.setElements([
+                      { role: 'textbox', name: 'Ask Gemini', value: '' },
+                      {
+                        tag: 'div',
+                        attributes: { 'data-test-id': 'suggestion-chips' },
+                        children: [{ role: 'button', name: 'Create image', attributes: { 'aria-pressed': 'true' } }],
+                      },
+                      { role: 'button', name: 'Tools' },
+                    ]);
+                  },
+                },
+              ],
+            },
+          ]);
+        },
+      },
+    ],
+  });
+  const suggestionFail = await selectCreationTool(suggestionOnlyPage, 'image', {
+    menuTimeoutMs: 50,
+    settleMs: 30,
+    pollMs: 5,
+  });
+  assert.equal(suggestionFail.ok, false);
+  assert.equal(suggestionFail.status, 'ui_changed');
 });

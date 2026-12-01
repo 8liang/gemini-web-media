@@ -22,6 +22,19 @@ const VALUE_FLAGS = new Set([
   'backend',
 ]);
 
+function parseBooleanFlagValue(key, rawVal) {
+  const normalized = rawVal.toLowerCase();
+  if (normalized === '' || normalized === 'true' || normalized === '1' || normalized === 'yes') {
+    return true;
+  }
+  if (normalized === 'false' || normalized === '0' || normalized === 'no') {
+    return false;
+  }
+  throw new Error(
+    `Invalid boolean value "${rawVal}" for --${key}; expected true, false, 1, 0, yes, or no`,
+  );
+}
+
 /**
  * Parse CLI arguments into command, optional subcommand, positionals, and flags.
  * Only `auth` and `downloads` consume a second non-flag token as `subcommand`.
@@ -52,7 +65,7 @@ export function parseCliArgs(argv) {
         const key = token.slice(2, eqIdx);
         const rawVal = token.slice(eqIdx + 1);
         if (BOOLEAN_FLAGS.has(key)) {
-          flags[key] = rawVal === 'false' ? false : true;
+          flags[key] = parseBooleanFlagValue(key, rawVal);
         } else {
           flags[key] = rawVal;
         }

@@ -850,6 +850,15 @@ export async function runDownloadsCollect(opts = {}, deps = {}) {
     };
   }
 
+  const mode = opts?.mode === undefined ? 'copy' : opts.mode;
+  if (mode !== 'copy' && mode !== 'move') {
+    return {
+      status: 'error',
+      files: [],
+      error: `Invalid collect mode "${mode}"; expected "copy" or "move"`,
+    };
+  }
+
   let timeoutMs;
   let minFiles;
   try {
@@ -911,7 +920,7 @@ export async function runDownloadsCollect(opts = {}, deps = {}) {
       target,
       outputDir,
       output,
-      mode: opts?.mode ?? 'copy',
+      mode,
       cwd: opts?.cwd,
       now: opts?.now,
     });

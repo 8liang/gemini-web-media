@@ -19,6 +19,26 @@ const COMPOSER_FALLBACK_SELECTOR =
 const MENU_CONTAINER_SELECTOR = '[role="menu"], [role="listbox"], .cdk-overlay-pane';
 const COMPOSER_CONTAINER_SELECTOR =
   'input-area, .input-area, [class*="composer" i], [class*="input-area" i], [data-testid*="composer" i]';
+const SUGGESTION_CONTAINER_PARTS = [
+  '[data-test-id*="suggestion" i]',
+  '[data-testid*="suggestion" i]',
+  '[class*="suggestion" i]',
+  '[data-test-id*="starter" i]',
+  '[data-testid*="starter" i]',
+  '[class*="starter" i]',
+];
+const SUGGESTION_ITEM_SELECTOR = SUGGESTION_CONTAINER_PARTS.flatMap((container) =>
+  ['button', '[role="button"]', '[role="status"]', '[aria-label]'].map((child) => `${container} ${child}`),
+).join(', ');
+const SUGGESTION_ANCESTOR_XPATH =
+  'xpath=ancestor::*[' +
+  'contains(translate(@data-test-id,"SUGGESTION","suggestion"),"suggestion") or ' +
+  'contains(translate(@data-testid,"SUGGESTION","suggestion"),"suggestion") or ' +
+  'contains(translate(@class,"SUGGESTION","suggestion"),"suggestion") or ' +
+  'contains(translate(@data-test-id,"STARTER","starter"),"starter") or ' +
+  'contains(translate(@data-testid,"STARTER","starter"),"starter") or ' +
+  'contains(translate(@class,"STARTER","starter"),"starter")' +
+  ']';
 const IMAGE_MEDIA_SELECTOR =
   'generated-image img, single-image img, [data-testid*="generated"] img, [data-test-id*="generated"] img, img[alt*="Generated" i], img[alt*="生成"]';
 const VIDEO_MEDIA_SELECTOR = 'video, [data-testid*="video"] video, [data-test-id*="video"] video';
@@ -510,12 +530,47 @@ async function findMenuAction(page, names) {
         return scopedMatch;
       }
     }
-    if (containers.length > 0) {
-      return null;
-    }
   }
 
-  return findByRolesAndNames(page, ['button'], names, { includeText: true });
+  return null;
+}
+
+async function getElementSignature(item) {
+  const role = typeof item.getAttribute === 'function' ? await item.getAttribute('role') : null;
+  const ariaLabel = typeof item.getAttribute === 'function' ? await item.getAttribute('aria-label') : null;
+  const text = await readText(item);
+  return `${String(role || '').trim().toLowerCase()}|${String(ariaLabel || '').trim().toLowerCase()}|${String(text || '').trim().toLowerCase()}`;
+}
+
+async function collectSuggestionSignatureCounts(page) {
+  const counts = new Map();
+  if (typeof page.locator !== 'function') {
+    return counts;
+  }
+  const matches = await collectVisibleMatches(page.locator(SUGGESTION_ITEM_SELECTOR));
+  for (const item of matches) {
+    const sig = await getElementSignature(item);
+    counts.set(sig, (counts.get(sig) ?? 0) + 1);
+  }
+  return counts;
+}
+
+async function isInsideSuggestionContainer(item, localSuggestionCounts) {
+  let matchedByXpath = false;
+  if (typeof item.locator === 'function') {
+    if ((await safeCount(item.locator(SUGGESTION_ANCESTOR_XPATH))) > 0) {
+      matchedByXpath = true;
+    }
+  }
+  if (localSuggestionCounts && localSuggestionCounts.size > 0) {
+    const sig = await getElementSignature(item);
+    const count = localSuggestionCounts.get(sig) ?? 0;
+    if (count > 0) {
+      localSuggestionCounts.set(sig, count - 1);
+      return true;
+    }
+  }
+  return matchedByXpath;
 }
 
 async function findActiveToolChip(page, target) {
@@ -523,8 +578,21 @@ async function findActiveToolChip(page, target) {
   const chipLabels = [...targetLabels, '取消选择', 'Deselect', 'Remove tool'];
   const excludedToolsButtonLabels = new Set(LOCATORS.toolsMenuButton.map((l) => l.toLowerCase()));
 
-  const checkCandidates = async (loc, matchedName) => {
+  let scopes = [page];
+  let scopedToComposer = false;
+  if (typeof page.locator === 'function') {
+    const composerWrappers = await collectVisibleMatches(page.locator(COMPOSER_CONTAINER_SELECTOR));
+    if (composerWrappers.length > 0) {
+      scopes = composerWrappers;
+      scopedToComposer = true;
+    }
+  }
+
+  const suggestionCounts = scopedToComposer ? null : await collectSuggestionSignatureCounts(page);
+
+  const checkCandidates = async (loc, matchedName, { requireLabelMatch = false } = {}) => {
     const matches = await collectVisibleMatches(loc);
+    const localSuggestionCounts = suggestionCounts ? new Map(suggestionCounts) : null;
     for (const item of matches) {
       const role = typeof item.getAttribute === 'function' ? await item.getAttribute('role') : null;
       if (role && ['menuitem', 'menuitemradio', 'menuitemcheckbox', 'option'].includes(role)) {
@@ -536,18 +604,19 @@ async function findActiveToolChip(page, target) {
       if (effectiveLabel && excludedToolsButtonLabels.has(effectiveLabel)) {
         continue;
       }
+      if (!scopedToComposer && (await isInsideSuggestionContainer(item, localSuggestionCounts))) {
+        continue;
+      }
+      if (requireLabelMatch) {
+        const combined = `${ariaLabel || ''} ${text}`.toLowerCase();
+        if (!includesAny(combined, chipLabels)) {
+          continue;
+        }
+      }
       return true;
     }
     return false;
   };
-
-  let scopes = [page];
-  if (typeof page.locator === 'function') {
-    const composerWrappers = await collectVisibleMatches(page.locator(COMPOSER_CONTAINER_SELECTOR));
-    if (composerWrappers.length > 0) {
-      scopes = composerWrappers;
-    }
-  }
 
   for (const scope of scopes) {
     for (const exact of [true, false]) {
@@ -569,17 +638,15 @@ async function findActiveToolChip(page, target) {
     }
   }
 
-  if (typeof page.locator === 'function') {
-    const chipLoc = page.locator(
+  for (const scope of scopes) {
+    if (typeof scope.locator !== 'function') {
+      continue;
+    }
+    const chipLoc = scope.locator(
       '[aria-pressed="true"], [data-testid*="tool-chip" i], [data-test-id*="tool-chip" i], [data-testid*="chip" i]',
     );
-    const matches = await collectVisibleMatches(chipLoc);
-    for (const item of matches) {
-      const ariaLabel = typeof item.getAttribute === 'function' ? await item.getAttribute('aria-label') : null;
-      const combined = `${ariaLabel || ''} ${await readText(item)}`.toLowerCase();
-      if (includesAny(combined, chipLabels)) {
-        return true;
-      }
+    if (await checkCandidates(chipLoc, '', { requireLabelMatch: true })) {
+      return true;
     }
   }
 
@@ -596,6 +663,7 @@ export async function selectCreationTool(page, target, opts = {}) {
     throw new Error(`Invalid target "${target}"`);
   }
   const settleMs = resolveNonNegativeMs(opts?.settleMs, 1500, 'settleMs');
+  const menuTimeoutMs = resolveNonNegativeMs(opts?.menuTimeoutMs ?? settleMs, 1500, 'menuTimeoutMs');
   const pollMs = resolvePositiveMs(opts?.pollMs, 100, 'pollMs');
 
   const toolsButtonMatch = await findByRolesAndNames(page, ['button'], LOCATORS.toolsMenuButton, {
@@ -611,10 +679,22 @@ export async function selectCreationTool(page, target, opts = {}) {
 
   await toolsButtonMatch.locator.click();
 
-  let toolMatch = await findMenuAction(page, targetNames);
+  const firstMenuMatch = await pollUntil(menuTimeoutMs, pollMs, async () => {
+    const direct = await findMenuAction(page, targetNames);
+    if (direct) {
+      return { kind: 'target', match: direct };
+    }
+    const more = await findMenuAction(page, LOCATORS.moreTools);
+    if (more) {
+      return { kind: 'more', match: more };
+    }
+    return null;
+  });
+
+  let toolMatch = firstMenuMatch?.kind === 'target' ? firstMenuMatch.match : null;
 
   if (!toolMatch) {
-    const moreToolsMatch = await findMenuAction(page, LOCATORS.moreTools);
+    const moreToolsMatch = firstMenuMatch?.kind === 'more' ? firstMenuMatch.match : null;
     if (!moreToolsMatch) {
       return {
         ok: false,
@@ -631,7 +711,7 @@ export async function selectCreationTool(page, target, opts = {}) {
     }
 
     await moreToolsMatch.locator.click();
-    toolMatch = await findMenuAction(page, targetNames);
+    toolMatch = await pollUntil(menuTimeoutMs, pollMs, () => findMenuAction(page, targetNames));
     if (!toolMatch) {
       return {
         ok: false,

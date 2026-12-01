@@ -467,6 +467,30 @@ test('runDownloadsSnapshot and runDownloadsCollect capture snapshot and collect 
     });
     assert.equal(timeoutRes.status, 'timeout');
     assert.deepEqual(timeoutRes.files, []);
+
+    let waitCalled = false;
+    const startMs = Date.now();
+    const invalidModeRes = await runDownloadsCollect(
+      {
+        snapshot: snapAfter.snapshot,
+        target: 'image',
+        outputDir: outDir,
+        mode: 'link',
+        timeoutSec: 10,
+      },
+      {
+        waitForNewDownloads: async () => {
+          waitCalled = true;
+          throw new Error('waitForNewDownloads must not be called on invalid mode');
+        },
+      },
+    );
+    const elapsedMs = Date.now() - startMs;
+    assert.equal(invalidModeRes.status, 'error');
+    assert.deepEqual(invalidModeRes.files, []);
+    assert.match(invalidModeRes.error, /invalid collect mode/i);
+    assert.equal(waitCalled, false);
+    assert.ok(elapsedMs < 1000, `Expected immediate validation failure, took ${elapsedMs}ms`);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

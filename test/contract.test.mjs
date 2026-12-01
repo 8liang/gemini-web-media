@@ -68,6 +68,9 @@ test('constants match spec enums, timeouts, and bilingual locators', () => {
   assert.ok(LOCATORS.targetTools.video.includes('Create video'));
   assert.ok(LOCATORS.targetTools.music.includes('制作音乐'));
   assert.ok(LOCATORS.targetTools.music.includes('Create music'));
+
+  assert.equal(LOCATORS.quotaIndicators.includes('稍后再试'), false);
+  assert.equal(LOCATORS.quotaIndicators.includes('try again later'), false);
 });
 
 test('parseCliArgs parses auth, downloads, generate, --flag=value, booleans, and --prompt=-', () => {
@@ -118,6 +121,17 @@ test('parseCliArgs parses auth, downloads, generate, --flag=value, booleans, and
   assert.equal(eqEmpty.flags.prompt, '');
 
   assert.throws(() => parseCliArgs(['generate', '--prompt']), /missing value/i);
+
+  assert.equal(parseCliArgs(['auth', 'remove', 'acct', '--yes=0']).flags.yes, false);
+  assert.equal(parseCliArgs(['auth', 'remove', 'acct', '--yes=no']).flags.yes, false);
+  assert.equal(parseCliArgs(['auth', 'remove', 'acct', '--yes=NO']).flags.yes, false);
+  assert.equal(parseCliArgs(['generate', '--headed=1']).flags.headed, true);
+  assert.equal(parseCliArgs(['generate', '--headed=yes']).flags.headed, true);
+  assert.equal(parseCliArgs(['generate', '--headed=YES']).flags.headed, true);
+  assert.equal(parseCliArgs(['generate', '--headed=false']).flags.headed, false);
+  assert.equal(parseCliArgs(['generate', '--headed=true']).flags.headed, true);
+  assert.equal(parseCliArgs(['generate', '--headed=']).flags.headed, true);
+  assert.throws(() => parseCliArgs(['generate', '--headed=maybe']), /invalid boolean/i);
 });
 
 test('resolvePromptInput preserves verbatim text including leading dashes, quotes, newlines, and emoji', async () => {

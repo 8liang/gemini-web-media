@@ -143,14 +143,14 @@ export const LOCATORS = Object.freeze({
   quotaIndicators: Object.freeze([
     '配额',
     '已达上限',
+    '达到上限',
+    '次数上限',
     '次数已用完',
     '已达到限制',
-    '稍后再试',
     'limit reached',
     'quota',
     'daily limit',
     'rate limit',
-    'try again later',
     'reached your limit',
   ]),
   refusalIndicators: Object.freeze([

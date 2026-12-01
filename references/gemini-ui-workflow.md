@@ -28,7 +28,7 @@ All three backends (`playwright`, `t3-preview`, `chrome-mcp`) MUST follow these 
    - Poll UI state without injecting page scripts until one of the following occurs:
      - **Ready (`ok` candidate):** Stop generating control (`停止生成` / `停止回答` / `Stop generating` / `Stop response` / `Stop`) disappears, AND the latest model response contains the target media (`image` img, `<video>`, or `<audio>`/music player) PLUS an enabled download button.
      - **Policy Refusal (`policy_refused`):** Generation finishes with refusal phrasing (`我无法生成`, `安全政策`, `内容政策`, `i can't generate`, `unable to generate`, `safety policy`, `content policy`, `violates`, etc.). Copy `replyText` verbatim.
-     - **Quota Exceeded (`quota_exceeded`):** Generation finishes with quota/rate limit phrasing (`配额`, `已达上限`, `次数已用完`, `quota`, `daily limit`, `rate limit`, `limit reached`, `try again later`, etc.).
+     - **Quota Exceeded (`quota_exceeded`):** Generation finishes with quota/rate limit phrasing (`配额`, `已达上限`, `次数已用完`, `quota`, `daily limit`, `rate limit`, `limit reached`, etc.).
      - **Text-only without media:** Never treat a plain-text reply as `ok`; if generation finishes without media or refusal/quota cues, report `tool_unavailable` or `ui_changed` / `error` per inspection.
      - **Timeout (`timeout`):** Default budgets are `image: 180s`, `music: 300s`, `video: 480s`. Record `chatUrl` and return `timeout`.
 7. **Download Native Media & Return Contract JSON:**
