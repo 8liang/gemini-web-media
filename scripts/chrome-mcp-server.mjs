@@ -24,7 +24,10 @@ export function resolveChromeMcpConfig(env = process.env) {
   const port = Number.isInteger(rawPort) && rawPort > 0 && rawPort < 65536 ? rawPort : 9333;
   const mcpCommand = String(env?.GEMINI_PLAYWRIGHT_MCP || 'playwright-mcp').trim() || 'playwright-mcp';
   const mcpCli = String(env?.GEMINI_PLAYWRIGHT_MCP_CLI || '').trim();
-  return { account, profileDir, port, mcpCommand, mcpCli };
+  const rawActionTimeout = Number(env?.GEMINI_MCP_ACTION_TIMEOUT_MS || 15000);
+  const actionTimeoutMs =
+    Number.isInteger(rawActionTimeout) && rawActionTimeout >= 1000 ? rawActionTimeout : 15000;
+  return { account, profileDir, port, mcpCommand, mcpCli, actionTimeoutMs };
 }
 
 export function buildChromeArgs(config, url = GEMINI_URL) {
@@ -34,6 +37,15 @@ export function buildChromeArgs(config, url = GEMINI_URL) {
     '--no-first-run',
     '--no-default-browser-check',
     url,
+  ];
+}
+
+export function buildMcpArgs(config) {
+  return [
+    '--cdp-endpoint',
+    `http://127.0.0.1:${config.port}`,
+    '--timeout-action',
+    String(config.actionTimeoutMs ?? 15000),
   ];
 }
 
@@ -92,7 +104,7 @@ async function main() {
     }
   }
 
-  const mcpArgs = ['--cdp-endpoint', `http://127.0.0.1:${config.port}`];
+  const mcpArgs = buildMcpArgs(config);
   const mcp = config.mcpCli
     ? spawn(process.execPath, [config.mcpCli, ...mcpArgs], { stdio: 'inherit' })
     : spawn(config.mcpCommand, mcpArgs, { stdio: 'inherit' });

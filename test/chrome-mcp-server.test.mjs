@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import {
   buildChromeArgs,
+  buildMcpArgs,
   resolveChromeMcpConfig,
 } from '../scripts/chrome-mcp-server.mjs';
 
@@ -18,12 +19,19 @@ test('chrome-mcp-server: resolveChromeMcpConfig derives the account profile and 
   assert.equal(config.port, 9444);
   assert.equal(config.mcpCommand, '/opt/bin/playwright-mcp');
   assert.equal(config.mcpCli, '');
+  assert.equal(config.actionTimeoutMs, 15000);
 
   const cliConfig = resolveChromeMcpConfig({
     HOME: '/Users/example',
     GEMINI_PLAYWRIGHT_MCP_CLI: '/opt/lib/@playwright/mcp/cli.js',
   });
   assert.equal(cliConfig.mcpCli, '/opt/lib/@playwright/mcp/cli.js');
+
+  const timeoutConfig = resolveChromeMcpConfig({
+    HOME: '/Users/example',
+    GEMINI_MCP_ACTION_TIMEOUT_MS: '20000',
+  });
+  assert.equal(timeoutConfig.actionTimeoutMs, 20000);
 
   const fallback = resolveChromeMcpConfig({
     HOME: '/Users/example',
@@ -49,4 +57,13 @@ test('chrome-mcp-server: buildChromeArgs launches stock Chrome with CDP and no a
     'https://gemini.google.com/app',
   ]);
   assert.equal(args.some((arg) => /enable-automation|use-mock-keychain/.test(arg)), false);
+});
+
+test('chrome-mcp-server: buildMcpArgs attaches over CDP with a longer action timeout', () => {
+  assert.deepEqual(buildMcpArgs({ port: 9333, actionTimeoutMs: 15000 }), [
+    '--cdp-endpoint',
+    'http://127.0.0.1:9333',
+    '--timeout-action',
+    '15000',
+  ]);
 });

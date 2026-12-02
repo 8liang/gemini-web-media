@@ -19,6 +19,7 @@ It launches **stock Google Chrome** with the signed-in profile and `--remote-deb
 - `GEMINI_WEB_MEDIA_ACCOUNT` (default `personal`) or `GEMINI_CHROME_PROFILE_DIR` for an explicit profile.
 - `GEMINI_CHROME_CDP_PORT` (default `9333`).
 - `GEMINI_PLAYWRIGHT_MCP_CLI` — absolute path to `@playwright/mcp/cli.js` when `playwright-mcp` is not on the agent's `PATH`.
+- `GEMINI_MCP_ACTION_TIMEOUT_MS` (default `15000`). Gemini's animated composer controls can exceed Playwright MCP's default 5s actionability window, producing `Timeout ... waiting for element to be visible, enabled and stable`; the wrapper passes this as `--timeout-action`.
 
 **Critical:** never start `@playwright/mcp --user-data-dir <signed-in profile>` directly. Playwright's default mock keychain cannot decrypt the profile's cookies and a real run cleared the whole cookie DB (signing the account out). Always attach over CDP to a normally launched Chrome, as the wrapper does.
 
