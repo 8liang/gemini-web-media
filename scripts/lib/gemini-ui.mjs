@@ -1081,7 +1081,10 @@ export async function waitForGenerationResult(page, opts) {
   const deadline = Date.now() + timeoutMs;
   let lastReplyText = '';
   let lastChatUrl = '';
+  let sawChatUrl = false;
+  let leftConversationConfirms = 0;
   let textOnlyConfirms = 0;
+  const chatUrlRe = /\/app\/[A-Za-z0-9_-]+/i;
 
   while (true) {
     const obs = await observeGenerationState(page, target);
@@ -1091,8 +1094,11 @@ export async function waitForGenerationResult(page, opts) {
 
     const outcome = classifyResponseOutcome(obs);
     const currentUrl = typeof page.url === 'function' ? page.url() : '';
-    if (/\/app\/[A-Za-z0-9_-]+/i.test(currentUrl)) {
+    const onConversationPage = chatUrlRe.test(currentUrl);
+    if (onConversationPage) {
       lastChatUrl = currentUrl;
+      sawChatUrl = true;
+      leftConversationConfirms = 0;
     }
     const chatUrl = lastChatUrl || currentUrl;
 
@@ -1144,6 +1150,22 @@ export async function waitForGenerationResult(page, opts) {
       }
     } else {
       textOnlyConfirms = 0;
+    }
+
+    // Gemini sometimes abandons a failed turn by returning to the tool landing page (/app).
+    if (sawChatUrl && !onConversationPage && !obs.isGenerating && !obs.hasMedia && obs.replyText.length === 0) {
+      leftConversationConfirms += 1;
+      if (leftConversationConfirms >= 2) {
+        return {
+          status: 'error',
+          replyText: lastReplyText,
+          chatUrl,
+          retryable: true,
+          error: 'Gemini left the conversation before producing media; the generation was abandoned.',
+        };
+      }
+    } else if (onConversationPage) {
+      leftConversationConfirms = 0;
     }
 
     const remainingMs = deadline - Date.now();

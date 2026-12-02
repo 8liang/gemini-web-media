@@ -964,13 +964,36 @@ test('gemini-ui: waitForGenerationResult fails fast when the error turn is compl
   assert.equal(res.chatUrl, 'https://gemini.google.com/app/chat-error-lingering-stop');
 });
 
-test('gemini-ui: waitForGenerationResult timeout keeps the last conversation URL after Gemini returns to /app', async () => {
-  const page = createFakePage({ url: 'https://gemini.google.com/app' });
-  setTimeout(() => page.setUrl('https://gemini.google.com/app/chat-kept'), 10);
-  setTimeout(() => page.setUrl('https://gemini.google.com/app'), 40);
+test('gemini-ui: waitForGenerationResult timeout preserves the conversation URL while still generating', async () => {
+  const page = createFakePage({
+    url: 'https://gemini.google.com/app/chat-kept',
+    elements: [{ role: 'button', name: '停止生成' }],
+  });
   const res = await waitForGenerationResult(page, { target: 'music', timeoutMs: 100, pollMs: 10 });
   assert.equal(res.status, 'timeout');
   assert.equal(res.chatUrl, 'https://gemini.google.com/app/chat-kept');
+});
+
+test('gemini-ui: waitForGenerationResult fails fast when Gemini abandons the conversation and returns to /app', async () => {
+  const page = createFakePage({ url: GEMINI_URL, elements: [] });
+  setTimeout(() => {
+    page.setUrl('https://gemini.google.com/app/chat-abandoned');
+    page.setElements([{ tag: 'model-response', text: '', children: [] }]);
+  }, 10);
+  setTimeout(() => {
+    page.setUrl(GEMINI_URL);
+    page.setElements([{ role: 'textbox', name: '问问 Gemini', value: 'a paper boat' }]);
+  }, 60);
+
+  const started = Date.now();
+  const res = await waitForGenerationResult(page, { target: 'video', timeoutMs: 5000, pollMs: 10 });
+  const elapsed = Date.now() - started;
+
+  assert.equal(res.status, 'error');
+  assert.equal(res.retryable, true);
+  assert.match(res.error, /abandoned/i);
+  assert.equal(res.chatUrl, 'https://gemini.google.com/app/chat-abandoned');
+  assert.ok(elapsed < 2000, `expected fast failure, took ${elapsed}ms`);
 });
 
 test('gemini-ui: downloadGeneratedMedia uses waitForEvent(download), suffixes multi-output, and rejects 0-byte files', async () => {

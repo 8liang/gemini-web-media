@@ -30,7 +30,7 @@ Generate `image`, `video`, or `music` media through `https://gemini.google.com/a
 - **No script mutation or private RPCs:** Never inject JS, hook `fetch`/`XHR`, spoof `navigator.webdriver`, or replay private endpoints.
 - **User-owned auth:** Never probe `storageState`, export cookies/Keychain secrets, auto-fill passwords, or bypass CAPTCHA/2FA. Return `auth_required` or `challenge_required` for user handoff.
 - **Verified downloads only:** Never return `ok` without at least one downloaded file (`sizeBytes > 0`).
-- **Transient retry only:** Retry a fresh chat only when the completed reply is a Gemini transient error (`Something went wrong`, `I can't generate ... directly`). Never retry `policy_refused`, `quota_exceeded`, `timeout`, or `tool_unavailable`.
+- **Transient retry only:** Retry only transient Gemini errors (`Something went wrong`) or an abandoned chat (returns to bare `/app`). Never retry `policy_refused`, `quota_exceeded`, `timeout`, or `tool_unavailable`.
 
 ## Anti-Rationalization Table
 
