@@ -87,7 +87,14 @@ function makeLocator(getElements) {
         const el = resolveList()[0];
         if (!el) throw new Error('Element not found for click');
         if (el.disabled) throw new Error('Element is disabled');
+        // Like Playwright, a click moves the mouse over the element first.
+        await el.onHover?.();
         await el.onClick?.();
+      },
+      async hover() {
+        const el = resolveList()[0];
+        if (!el) throw new Error('Element not found for hover');
+        await el.onHover?.();
       },
       async fill(value) {
         const el = resolveList()[0];
@@ -631,18 +638,30 @@ test('pure classifiers: classifyPageState, classifyResponseOutcome, parseAccount
       hasMedia: false,
       hasDownloadButton: false,
       isGenerating: false,
+      isComplete: true,
       replyText: 'Something went wrong. Please try again later.',
     }),
-    'text_only',
+    'transient_error',
   );
   assert.equal(
     classifyResponseOutcome({
       hasMedia: false,
       hasDownloadButton: false,
       isGenerating: false,
+      isComplete: true,
       replyText: '发生错误，请稍后再试。',
     }),
-    'text_only',
+    'transient_error',
+  );
+  assert.equal(
+    classifyResponseOutcome({
+      hasMedia: false,
+      hasDownloadButton: false,
+      isGenerating: false,
+      isComplete: true,
+      replyText: "I can't generate or play audio files directly here, but I can give you a blueprint.",
+    }),
+    'transient_error',
   );
 
   assert.equal(parseAccountHint('Google Account: Alice (alice@example.com)'), 'alice@example.com');
@@ -927,6 +946,33 @@ test('gemini-ui: waitForGenerationResult handles ready, text_only, quota_exceede
   assert.equal(timeoutRes.chatUrl, 'https://gemini.google.com/app/chat-pending-999');
 });
 
+test('gemini-ui: waitForGenerationResult fails fast when the error turn is complete but the Stop button lingers', async () => {
+  const page = createFakePage({
+    url: 'https://gemini.google.com/app/chat-error-lingering-stop',
+    elements: [
+      { role: 'button', name: '停止回答' },
+      {
+        tag: 'model-response',
+        text: 'Gemini 说\nSomething went wrong. Please try again later.',
+        children: [{ tag: 'message-actions' }],
+      },
+    ],
+  });
+  const res = await waitForGenerationResult(page, { target: 'video', timeoutMs: 500, pollMs: 10 });
+  assert.equal(res.status, 'error');
+  assert.match(res.replyText, /Something went wrong/);
+  assert.equal(res.chatUrl, 'https://gemini.google.com/app/chat-error-lingering-stop');
+});
+
+test('gemini-ui: waitForGenerationResult timeout keeps the last conversation URL after Gemini returns to /app', async () => {
+  const page = createFakePage({ url: 'https://gemini.google.com/app' });
+  setTimeout(() => page.setUrl('https://gemini.google.com/app/chat-kept'), 10);
+  setTimeout(() => page.setUrl('https://gemini.google.com/app'), 40);
+  const res = await waitForGenerationResult(page, { target: 'music', timeoutMs: 100, pollMs: 10 });
+  assert.equal(res.status, 'timeout');
+  assert.equal(res.chatUrl, 'https://gemini.google.com/app/chat-kept');
+});
+
 test('gemini-ui: downloadGeneratedMedia uses waitForEvent(download), suffixes multi-output, and rejects 0-byte files', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gwm-ui-dl-'));
   try {
@@ -1067,6 +1113,80 @@ test('gemini-ui: downloadGeneratedMedia uses waitForEvent(download), suffixes mu
     );
     assert.equal(fs.readFileSync(dupFiles[0].path, 'utf8'), 'img-one');
     assert.equal(fs.readFileSync(dupFiles[1].path, 'utf8'), 'img-two');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('gemini-ui: downloadGeneratedMedia chooses the audio-only format from the music download menu', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gwm-ui-music-dl-'));
+  try {
+    let videoItemClicks = 0;
+    const page = createFakePage({
+      elements: [
+        {
+          tag: 'model-response',
+          children: [
+            {
+              role: 'button',
+              name: '下载音乐作品',
+              onClick() {
+                page.setElements([
+                  {
+                    tag: 'model-response',
+                    children: [
+                      {
+                        role: 'button',
+                        name: '下载音乐作品',
+                        onClick() {
+                          throw new Error('download button clicked twice');
+                        },
+                      },
+                      {
+                        role: 'menu',
+                        tag: 'div',
+                        children: [
+                          {
+                            role: 'menuitem',
+                            name: '视频 音频和封面图片',
+                            onClick() {
+                              videoItemClicks += 1;
+                            },
+                          },
+                          {
+                            role: 'menuitem',
+                            name: '纯音频 MP3 音轨',
+                            onClick() {
+                              page.emitDownload({
+                                suggestedFilename: () => 'October_Windowpane.mp3',
+                                failure: async () => null,
+                                async saveAs(dest) {
+                                  fs.writeFileSync(dest, 'mp3-bytes');
+                                },
+                              });
+                            },
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ]);
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+    const files = await downloadGeneratedMedia(page, {
+      target: 'music',
+      outputDir: path.join(tmp, 'out'),
+      timeoutMs: 1000,
+    });
+    assert.equal(videoItemClicks, 0);
+    assert.equal(files.length, 1);
+    assert.equal(files[0].filename, 'October_Windowpane.mp3');
+    assert.equal(fs.readFileSync(files[0].path, 'utf8'), 'mp3-bytes');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -1685,4 +1805,179 @@ test('gemini-ui: waitForGenerationResult keeps waiting while the live turn only 
   const textRes = await waitForGenerationResult(textPage, { target: 'image', timeoutMs: 200, pollMs: 5 });
   assert.equal(textRes.status, 'error');
   assert.equal(textRes.replyText, 'Here is an idea');
+});
+
+test('gemini-ui: selectCreationTool opens a More tools submenu that expands on hover and toggles shut on click', async () => {
+  const composer = { role: 'textbox', name: '问问 Gemini', value: '' };
+  const plus = { role: 'button', name: '上传和工具' };
+  let expanded = false;
+  const more = {
+    role: 'menuitem',
+    name: '更多工具',
+    attributes: { 'aria-expanded': 'false' },
+    onHover: () => render(true),
+    onClick: () => render(!expanded),
+  };
+  const video = {
+    role: 'menuitemcheckbox',
+    name: '制作视频',
+    onClick() {
+      page.setElements([composer, plus, { role: 'button', name: '取消选择“制作视频”' }]);
+    },
+  };
+  const page = createFakePage({ url: GEMINI_URL, elements: [composer, plus] });
+  function render(next) {
+    expanded = next;
+    more.attributes['aria-expanded'] = String(next);
+    page.setElements([composer, plus, more, ...(next ? [video] : [])]);
+  }
+  plus.onClick = () => render(false);
+
+  assert.deepEqual(await selectCreationTool(page, 'video', { settleMs: 60, pollMs: 5 }), { ok: true });
+});
+
+test('gemini-ui: selectCreationTool prefers the composer "上传和工具" button over sidebar items containing 工具', async () => {
+  const composer = { role: 'textbox', name: '问问 Gemini', value: '' };
+  const sidebarMore = {
+    role: 'button',
+    name: '“Gemini 媒体生成控制工具方案”的更多选项',
+    onClick() {
+      throw new Error('sidebar conversation options must not be clicked');
+    },
+  };
+  const plus = { role: 'button', name: '上传和工具' };
+  const page = createFakePage({ url: GEMINI_URL, elements: [sidebarMore, composer, plus] });
+  plus.onClick = () => {
+    page.setElements([
+      sidebarMore,
+      composer,
+      plus,
+      {
+        role: 'menuitem',
+        name: '制作视频',
+        onClick() {
+          page.setElements([sidebarMore, composer, plus, { role: 'button', name: '取消选择“制作视频”' }]);
+        },
+      },
+    ]);
+  };
+
+  assert.deepEqual(await selectCreationTool(page, 'video', { settleMs: 60, pollMs: 5 }), { ok: true });
+});
+
+test('gemini-ui: selectCreationTool dismisses the first-use creation tool promo dialog that blocks the composer', async () => {
+  const composer = { role: 'textbox', name: '问问 Gemini', value: '' };
+  const plus = { role: 'button', name: '上传和工具' };
+  const chip = { role: 'button', name: '取消选择“制作视频”' };
+  let ctaClicks = 0;
+  const page = createFakePage({ url: GEMINI_URL, elements: [composer, plus] });
+  plus.onClick = () => {
+    page.setElements([
+      composer,
+      plus,
+      {
+        role: 'menuitem',
+        name: '制作视频',
+        onClick() {
+          page.setElements([
+            composer,
+            plus,
+            chip,
+            {
+              role: 'dialog',
+              tag: 'mat-dialog-container',
+              text: '创作视频\nGemini Omni 加持\n立即体验',
+              children: [
+                {
+                  role: 'button',
+                  name: '立即体验',
+                  onClick() {
+                    ctaClicks += 1;
+                    page.setElements([composer, plus, chip]);
+                  },
+                },
+              ],
+            },
+          ]);
+        },
+      },
+    ]);
+  };
+
+  assert.deepEqual(await selectCreationTool(page, 'video', { settleMs: 60, pollMs: 5 }), { ok: true });
+  assert.equal(ctaClicks, 1);
+});
+
+test('gemini-ui: selectCreationTool clears a restored prompt draft and stale tool chip before choosing the target', async () => {
+  const composer = {
+    role: 'textbox',
+    name: '问问 Gemini',
+    value: '',
+    text: 'old draft prompt',
+    isContentEditable: true,
+  };
+  const oldChip = {
+    role: 'button',
+    name: '取消选择“视频”',
+    onClick() {
+      page.setElements([composer, plus]);
+    },
+  };
+  const plus = {
+    role: 'button',
+    name: '上传和工具',
+    onClick() {
+      page.setElements([
+        composer,
+        plus,
+        {
+          role: 'menuitem',
+          name: '制作图片',
+          onClick() {
+            page.setElements([composer, plus, { role: 'button', name: '取消选择“制作图片”' }]);
+          },
+        },
+      ]);
+    },
+  };
+  const page = createFakePage({ url: GEMINI_URL, elements: [composer, oldChip, plus] });
+
+  assert.deepEqual(await selectCreationTool(page, 'image', { settleMs: 60, pollMs: 5 }), { ok: true });
+  assert.equal(composer.filledCalls, 1);
+  assert.equal(composer.value, '');
+});
+
+test('gemini-ui: submitVerbatimPrompt clears a late promo dialog and retries Send once', async () => {
+  const composer = { role: 'textbox', name: '问问 Gemini', value: '' };
+  let sendClicks = 0;
+  let ctaClicks = 0;
+  const send = {
+    role: 'button',
+    name: '发送',
+    onClick() {
+      sendClicks += 1;
+      if (sendClicks === 1) {
+        throw new Error('cdk-overlay-backdrop intercepts pointer events');
+      }
+    },
+  };
+  const dialog = {
+    role: 'dialog',
+    text: '创作视频',
+    children: [
+      {
+        role: 'button',
+        name: '立即体验',
+        onClick() {
+          ctaClicks += 1;
+          page.setElements([composer, send]);
+        },
+      },
+    ],
+  };
+  const page = createFakePage({ url: GEMINI_URL, elements: [composer, send, dialog] });
+
+  await submitVerbatimPrompt(page, 'a cat', { settleMs: 50, pollMs: 5 });
+  assert.equal(ctaClicks, 1);
+  assert.equal(sendClicks, 2);
 });

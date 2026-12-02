@@ -70,6 +70,21 @@ const DEFAULT_FILENAME_BY_TARGET = Object.freeze({
   music: 'gemini-music.m4a',
 });
 
+const DOWNLOAD_FORMAT_LABELS = Object.freeze({
+  image: Object.freeze([]),
+  video: Object.freeze(['视频', 'Video', 'MP4']),
+  music: Object.freeze(['MP3 音轨', '纯音频', 'MP3 track', 'Audio only', 'MP3']),
+});
+
+const TOOL_INTRO_DISMISS_LABELS = Object.freeze([
+  '立即体验',
+  '开始体验',
+  '开始使用',
+  'Try it now',
+  'Try now',
+  'Get started',
+]);
+
 function escapeRegExp(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -132,6 +147,9 @@ export function classifyResponseOutcome(obs) {
   }
   if (includesAny(lowerReply, LOCATORS.quotaIndicators)) {
     return 'quota_exceeded';
+  }
+  if (obs?.isComplete && includesAny(lowerReply, LOCATORS.transientErrorIndicators)) {
+    return 'transient_error';
   }
   return 'text_only';
 }
@@ -322,6 +340,36 @@ async function findComposer(page) {
     }
   }
   return null;
+}
+
+/**
+ * Gemini restores the previous prompt draft and tool chip into a "new" chat.
+ * Clear them so the target tool is attached to this generation, not a stale draft state.
+ */
+async function clearComposerDraft(page) {
+  const composer = await findComposer(page);
+  if (composer) {
+    const text = await readText(composer);
+    if (text.trim().length > 0 && typeof composer.fill === 'function') {
+      await composer.fill('');
+    }
+  }
+
+  for (let i = 0; i < 3; i += 1) {
+    const chip = await findByRolesAndNames(page, ['button'], ['取消选择', 'Deselect', 'Remove tool'], {
+      includeLabel: true,
+    });
+    if (!chip || (await isDisabled(chip.locator))) {
+      return;
+    }
+    await chip.locator.click();
+    await pollUntil(500, 100, async () => {
+      const remaining = await findByRolesAndNames(page, ['button'], ['取消选择', 'Deselect', 'Remove tool'], {
+        includeLabel: true,
+      });
+      return !remaining;
+    });
+  }
 }
 
 async function readPageBodyText(page) {
@@ -649,6 +697,53 @@ async function findActiveToolChip(page, target) {
 }
 
 /**
+ * First use of a creation tool can show a promo dialog whose backdrop blocks the composer.
+ * Return its primary dismiss/start button when present.
+ */
+async function findToolIntroDismissButton(page) {
+  if (typeof page.getByRole !== 'function') {
+    return null;
+  }
+  const dialogs = await collectVisibleMatches(page.getByRole('dialog'));
+  for (const dialog of dialogs) {
+    const match = await findByRolesAndNames(dialog, ['button'], TOOL_INTRO_DISMISS_LABELS);
+    if (match && !(await isDisabled(match.locator))) {
+      return match.locator;
+    }
+  }
+  return null;
+}
+
+/**
+ * Dismiss first-use creation-tool promo dialogs and wait until their backdrop is gone.
+ * Polls for up to `timeoutMs` in case the dialog mounts shortly after the tool click.
+ */
+async function dismissToolIntroDialogs(page, opts = {}) {
+  const timeoutMs = resolveNonNegativeMs(opts?.timeoutMs, 0, 'timeoutMs');
+  const pollMs = resolvePositiveMs(opts?.pollMs, 100, 'pollMs');
+  const deadline = Date.now() + timeoutMs;
+  let dismissed = false;
+
+  while (true) {
+    const dismiss = await findToolIntroDismissButton(page);
+    if (!dismiss) {
+      if (dismissed || Date.now() >= deadline) {
+        return dismissed;
+      }
+      await delay(pollMs);
+      continue;
+    }
+
+    await dismiss.click();
+    dismissed = true;
+    const closed = await pollUntil(2000, pollMs, async () => !(await findToolIntroDismissButton(page)));
+    if (!closed) {
+      return dismissed;
+    }
+  }
+}
+
+/**
  * Signed-out Gemini shows every creation tool greyed out; report that as a login problem, not a missing tool.
  */
 async function disabledToolFailure(page, error) {
@@ -670,6 +765,8 @@ export async function selectCreationTool(page, target, opts = {}) {
   const settleMs = resolveNonNegativeMs(opts?.settleMs, 1500, 'settleMs');
   const menuTimeoutMs = resolveNonNegativeMs(opts?.menuTimeoutMs ?? settleMs, 1500, 'menuTimeoutMs');
   const pollMs = resolvePositiveMs(opts?.pollMs, 100, 'pollMs');
+
+  await clearComposerDraft(page);
 
   const toolsButtonMatch = await findByRolesAndNames(page, ['button'], LOCATORS.toolsMenuButton, {
     includeLabel: true,
@@ -714,8 +811,18 @@ export async function selectCreationTool(page, target, opts = {}) {
       );
     }
 
-    await moreToolsMatch.locator.click();
-    toolMatch = await pollUntil(menuTimeoutMs, pollMs, () => findMenuAction(page, targetNames));
+    // Gemini expands this submenu on hover, and a click on the expanded item closes it again.
+    const moreTools = moreToolsMatch.locator;
+    if (typeof moreTools.hover === 'function') {
+      await moreTools.hover();
+      toolMatch = await pollUntil(Math.min(menuTimeoutMs, 600), pollMs, () => findMenuAction(page, targetNames));
+    }
+    if (!toolMatch) {
+      if ((await moreTools.getAttribute('aria-expanded')) !== 'true') {
+        await moreTools.click();
+      }
+      toolMatch = await pollUntil(menuTimeoutMs, pollMs, () => findMenuAction(page, targetNames));
+    }
     if (!toolMatch) {
       return {
         ok: false,
@@ -733,6 +840,9 @@ export async function selectCreationTool(page, target, opts = {}) {
   }
 
   await toolMatch.locator.click();
+
+  // Selecting video/music for the first time shows a promo dialog over the composer.
+  await dismissToolIntroDialogs(page, { timeoutMs: settleMs, pollMs });
 
   if (await pollUntil(settleMs, pollMs, () => findActiveToolChip(page, target))) {
     return { ok: true };
@@ -786,7 +896,22 @@ export async function submitVerbatimPrompt(page, prompt, opts = {}) {
     return null;
   });
   if (readySendButton) {
-    await readySendButton.click();
+    try {
+      await readySendButton.click();
+    } catch (err) {
+      // A late first-use promo dialog can cover the Send button; clear it and retry once.
+      const dismissed = await dismissToolIntroDialogs(page, { timeoutMs: 1000, pollMs });
+      if (!dismissed) {
+        throw err;
+      }
+      const retryMatch = await findByRolesAndNames(page, ['button'], LOCATORS.sendButton, {
+        includeLabel: true,
+      });
+      if (!retryMatch || (await isDisabled(retryMatch.locator))) {
+        throw err;
+      }
+      await retryMatch.locator.click();
+    }
     return;
   }
 
@@ -855,6 +980,24 @@ async function findDownloadButtons(page) {
   return [];
 }
 
+/**
+ * Music and video downloads open a format menu (video vs audio-only) instead of downloading immediately.
+ */
+async function findDownloadFormatItem(page, target) {
+  const labels = DOWNLOAD_FORMAT_LABELS[target] ?? [];
+  if (labels.length === 0 || typeof page.locator !== 'function') {
+    return null;
+  }
+  const containers = await collectVisibleMatches(page.locator(MENU_CONTAINER_SELECTOR));
+  for (const container of containers) {
+    const match = await findByRolesAndNames(container, ['menuitem', 'button'], labels);
+    if (match && !(await isDisabled(match.locator))) {
+      return match.locator;
+    }
+  }
+  return null;
+}
+
 async function detectGeneratedMedia(page, target, latestTurn, hasDownloadButton = false) {
   const scope = latestTurn ?? page;
   if (typeof scope.locator !== 'function') {
@@ -887,12 +1030,13 @@ async function observeGenerationState(page, target) {
   const stopMatch = await findByRolesAndNames(page, ['button'], LOCATORS.stopButton, {
     includeLabel: true,
   });
-  const isGenerating = Boolean(stopMatch);
   const latestTurn = await getLatestModelTurn(page);
   const replyText = latestTurn ? (await readText(latestTurn)).replace(REPLY_LABEL_RE, '').trim() : '';
   const isComplete =
     typeof latestTurn?.locator === 'function' &&
     (await collectVisibleMatches(latestTurn.locator(TURN_COMPLETE_SELECTOR))).length > 0;
+  // A finished error turn can leave the composer's Stop button visible; completion wins.
+  const isGenerating = Boolean(stopMatch) && !isComplete;
   const downloadButtons = await findDownloadButtons(page);
   const hasDownloadButton = downloadButtons.length > 0;
   const hasMedia = await detectGeneratedMedia(page, target, latestTurn, hasDownloadButton);
@@ -936,6 +1080,7 @@ export async function waitForGenerationResult(page, opts) {
 
   const deadline = Date.now() + timeoutMs;
   let lastReplyText = '';
+  let lastChatUrl = '';
   let textOnlyConfirms = 0;
 
   while (true) {
@@ -945,7 +1090,11 @@ export async function waitForGenerationResult(page, opts) {
     }
 
     const outcome = classifyResponseOutcome(obs);
-    const chatUrl = typeof page.url === 'function' ? page.url() : '';
+    const currentUrl = typeof page.url === 'function' ? page.url() : '';
+    if (/\/app\/[A-Za-z0-9_-]+/i.test(currentUrl)) {
+      lastChatUrl = currentUrl;
+    }
+    const chatUrl = lastChatUrl || currentUrl;
 
     if (outcome === 'ready') {
       return {
@@ -970,6 +1119,15 @@ export async function waitForGenerationResult(page, opts) {
         replyText: obs.replyText,
         chatUrl,
         error: obs.replyText || 'Gemini quota or rate limit reached.',
+      };
+    }
+
+    if (outcome === 'transient_error') {
+      return {
+        status: 'error',
+        replyText: obs.replyText,
+        chatUrl,
+        error: obs.replyText || 'Gemini reported an error while generating.',
       };
     }
 
@@ -1043,7 +1201,22 @@ export async function downloadGeneratedMedia(page, opts) {
   for (const button of buttons) {
     const downloadPromise = page.waitForEvent('download', { timeout: timeoutMs });
     downloadPromise.catch(() => {});
+    let downloadStarted = false;
+    downloadPromise.then(
+      () => {
+        downloadStarted = true;
+      },
+      () => {
+        downloadStarted = true;
+      },
+    );
     await button.click();
+    const formatItem = await pollUntil(2000, 100, () =>
+      downloadStarted ? null : findDownloadFormatItem(page, target),
+    );
+    if (formatItem) {
+      await formatItem.click();
+    }
     const download = await downloadPromise;
     if (typeof download.failure === 'function') {
       const failure = await download.failure();
