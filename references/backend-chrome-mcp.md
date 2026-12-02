@@ -2,6 +2,10 @@
 
 Use mounted Chrome MCP tools (`chrome-devtools-mcp` or `@playwright/mcp`) when selected by `auto` routing (no saved Playwright accounts and no T3 `preview_*` tools) or when `backend: "chrome-mcp"` is explicitly requested.
 
+## Availability Check
+
+Before starting, confirm one of the MCP servers is actually mounted in the current harness (its tools should be callable, e.g. `new_page` / `browser_navigate`). If neither is mounted, do not simulate one with shell scripts or silently fall back to another backend: return `status: "error"` with `actionRequired` asking the user to mount `chrome-devtools-mcp` or `@playwright/mcp`.
+
 ## Tool Mapping (`chrome-devtools-mcp` vs `@playwright/mcp`)
 
 | Action | `chrome-devtools-mcp` | `@playwright/mcp` |
