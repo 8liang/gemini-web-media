@@ -417,40 +417,35 @@ async function pollUntil(timeoutMs, pollMs, checkFn) {
  * Inspect the current Gemini page to determine authentication/challenge readiness and visible account hint.
  */
 export async function inspectAuthState(page, opts = {}) {
-  const loadTimeoutMs = resolveNonNegativeMs(opts?.loadTimeoutMs ?? opts?.settleMs, 3000, 'loadTimeoutMs');
+  const loadTimeoutMs = resolveNonNegativeMs(opts?.loadTimeoutMs ?? opts?.settleMs, 10_000, 'loadTimeoutMs');
   const pollMs = resolvePositiveMs(opts?.pollMs, 250, 'pollMs');
+  const deadline = Date.now() + loadTimeoutMs;
 
-  let obs = await probeAuthObservation(page);
-  let state = classifyPageState(obs);
+  // Signed-out Gemini also renders a composer, and renders it before the sign-in button. A composer alone is
+  // therefore not proof of a session: keep polling until the account avatar or a sign-in control shows up.
+  while (true) {
+    const obs = await probeAuthObservation(page);
+    const state = classifyPageState(obs);
+    const onGemini = isGeminiAppUrl(obs.url);
 
-  if (
-    loadTimeoutMs > 0 &&
-    isGeminiAppUrl(obs.url) &&
-    state === 'auth_required' &&
-    !obs.hasSignInButton &&
-    !obs.hasComposer
-  ) {
-    const deadline = Date.now() + loadTimeoutMs;
-    while (Date.now() < deadline) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        break;
-      }
-      await delay(Math.min(pollMs, remaining));
-      obs = await probeAuthObservation(page);
-      state = classifyPageState(obs);
-      if (state !== 'auth_required' || obs.hasSignInButton) {
-        break;
-      }
+    if (state === 'challenge_required' || !onGemini) {
+      return { state, emailHint: null, url: obs.url };
     }
-  }
 
-  const emailHint = state === 'ready' ? await readAccountHint(page) : null;
-  return {
-    state,
-    emailHint,
-    url: obs.url,
-  };
+    const emailHint = obs.hasComposer ? await readAccountHint(page) : null;
+    if (emailHint && (state === 'ready' || emailHint.includes('@'))) {
+      return { state: 'ready', emailHint, url: obs.url };
+    }
+    if (obs.hasSignInButton) {
+      return { state: 'auth_required', emailHint: null, url: obs.url };
+    }
+
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      return { state, emailHint, url: obs.url };
+    }
+    await delay(Math.min(pollMs, remaining));
+  }
 }
 
 async function countConversationTurns(page) {
@@ -654,6 +649,16 @@ async function findActiveToolChip(page, target) {
 }
 
 /**
+ * Signed-out Gemini shows every creation tool greyed out; report that as a login problem, not a missing tool.
+ */
+async function disabledToolFailure(page, error) {
+  const { state } = await inspectAuthState(page, { loadTimeoutMs: 0 });
+  return state === 'auth_required'
+    ? { ok: false, status: 'auth_required', error: `${error} The Gemini page is signed out.` }
+    : { ok: false, status: 'tool_unavailable', error };
+}
+
+/**
  * Open the composer `+` / Tools menu, select the target media creation tool (checking `More tools` if needed),
  * and verify the active tool chip appears before touching the composer.
  */
@@ -703,11 +708,10 @@ export async function selectCreationTool(page, target, opts = {}) {
       };
     }
     if (await isDisabled(moreToolsMatch.locator)) {
-      return {
-        ok: false,
-        status: 'tool_unavailable',
-        error: `More tools menu is disabled; creation tool for "${target}" is unavailable.`,
-      };
+      return disabledToolFailure(
+        page,
+        `More tools menu is disabled; creation tool for "${target}" is unavailable.`,
+      );
     }
 
     await moreToolsMatch.locator.click();
@@ -722,11 +726,10 @@ export async function selectCreationTool(page, target, opts = {}) {
   }
 
   if (await isDisabled(toolMatch.locator)) {
-    return {
-      ok: false,
-      status: 'tool_unavailable',
-      error: `Creation tool "${toolMatch.matchedLabel}" for "${target}" is disabled.`,
-    };
+    return disabledToolFailure(
+      page,
+      `Creation tool "${toolMatch.matchedLabel}" for "${target}" is disabled.`,
+    );
   }
 
   await toolMatch.locator.click();
@@ -875,19 +878,28 @@ async function detectGeneratedMedia(page, target, latestTurn, hasDownloadButton 
   return matches.length > 0;
 }
 
+// Every live turn starts with a visually hidden "Gemini said" heading, present before any content arrives.
+const REPLY_LABEL_RE = /^\s*Gemini\s*(?:说|said)\s*[:：]?\s*(?:\n|$)/i;
+// Rendered under a turn only once Gemini has finished responding.
+const TURN_COMPLETE_SELECTOR = 'message-actions, .response-footer.complete';
+
 async function observeGenerationState(page, target) {
   const stopMatch = await findByRolesAndNames(page, ['button'], LOCATORS.stopButton, {
     includeLabel: true,
   });
   const isGenerating = Boolean(stopMatch);
   const latestTurn = await getLatestModelTurn(page);
-  const replyText = latestTurn ? (await readText(latestTurn)).trim() : '';
+  const replyText = latestTurn ? (await readText(latestTurn)).replace(REPLY_LABEL_RE, '').trim() : '';
+  const isComplete =
+    typeof latestTurn?.locator === 'function' &&
+    (await collectVisibleMatches(latestTurn.locator(TURN_COMPLETE_SELECTOR))).length > 0;
   const downloadButtons = await findDownloadButtons(page);
   const hasDownloadButton = downloadButtons.length > 0;
   const hasMedia = await detectGeneratedMedia(page, target, latestTurn, hasDownloadButton);
 
   return {
     isGenerating,
+    isComplete,
     replyText,
     hasMedia,
     hasDownloadButton,
@@ -961,7 +973,7 @@ export async function waitForGenerationResult(page, opts) {
       };
     }
 
-    if (outcome === 'text_only' && obs.replyText.length > 0 && !obs.hasMedia) {
+    if (outcome === 'text_only' && obs.isComplete && obs.replyText.length > 0 && !obs.hasMedia) {
       textOnlyConfirms += 1;
       if (textOnlyConfirms >= confirmPolls || deadline - Date.now() <= 0) {
         return {

@@ -878,7 +878,7 @@ test('gemini-ui: waitForGenerationResult handles ready, text_only, quota_exceede
 
   const textOnlyPage = createFakePage({
     url: 'https://gemini.google.com/app/chat-text',
-    elements: [{ tag: 'model-response', text: 'Sorry, here is a story instead.' }],
+    elements: [{ tag: 'model-response', text: 'Sorry, here is a story instead.', children: [{ tag: 'message-actions' }] }],
   });
   const textOnlyRes = await waitForGenerationResult(textOnlyPage, { target: 'image', timeoutMs: 200, pollMs: 10 });
   assert.equal(textOnlyRes.status, 'error');
@@ -893,7 +893,7 @@ test('gemini-ui: waitForGenerationResult handles ready, text_only, quota_exceede
 
   const transientErrorPage = createFakePage({
     url: 'https://gemini.google.com/app/chat-transient',
-    elements: [{ tag: 'model-response', text: 'Something went wrong. Please try again later.' }],
+    elements: [{ tag: 'model-response', text: 'Something went wrong. Please try again later.', children: [{ tag: 'message-actions' }] }],
   });
   const transientErrorRes = await waitForGenerationResult(transientErrorPage, {
     target: 'image',
@@ -1161,6 +1161,7 @@ test('gemini-ui: decorative avatar img or generic Play button in text-only model
         children: [
           { tag: 'img', visible: true, attributes: { alt: 'Gemini avatar' } },
           { tag: 'message-content', text: 'I can explain that instead.' },
+          { tag: 'message-actions' },
         ],
       },
     ],
@@ -1181,6 +1182,7 @@ test('gemini-ui: decorative avatar img or generic Play button in text-only model
         tag: 'model-response',
         text: 'Here are the lyrics you requested.',
         children: [
+          { tag: 'message-actions' },
           {
             tag: 'button',
             role: 'button',
@@ -1599,4 +1601,88 @@ test('gemini-ui: selectCreationTool polls async + and More tools menus, blocks p
   });
   assert.equal(suggestionFail.ok, false);
   assert.equal(suggestionFail.status, 'ui_changed');
+});
+
+test('gemini-ui: inspectAuthState does not report ready when the composer renders before the sign-in button', async () => {
+  // Live signed-out Gemini renders a usable composer first and the 登录 button afterwards.
+  const signedOutPage = createFakePage({
+    url: GEMINI_URL,
+    elements: [{ role: 'textbox', name: '问问 Gemini' }],
+  });
+  setTimeout(() => {
+    signedOutPage.setElements([
+      { role: 'textbox', name: '问问 Gemini' },
+      { role: 'button', name: '登录' },
+    ]);
+  }, 30);
+  const signedOut = await inspectAuthState(signedOutPage, { loadTimeoutMs: 300, pollMs: 5 });
+  assert.equal(signedOut.state, 'auth_required');
+  assert.equal(signedOut.emailHint, null);
+
+  // A chat title containing 登录 must not hide a visible signed-in account.
+  const signedInPage = createFakePage({
+    url: GEMINI_URL,
+    elements: [
+      { role: 'textbox', name: '问问 Gemini' },
+      { role: 'link', name: '登录页面设计' },
+      { role: 'button', name: 'Google 账号：Bob (bob@example.com)', ariaLabel: 'Google 账号：Bob (bob@example.com)' },
+    ],
+  });
+  const signedIn = await inspectAuthState(signedInPage, { loadTimeoutMs: 100, pollMs: 5 });
+  assert.equal(signedIn.state, 'ready');
+  assert.equal(signedIn.emailHint, 'bob@example.com');
+});
+
+test('gemini-ui: selectCreationTool reports auth_required when tools are disabled because the page is signed out', async () => {
+  const base = [{ role: 'textbox', name: '问问 Gemini' }, { role: 'button', name: '登录' }];
+  const page = createFakePage({
+    url: GEMINI_URL,
+    elements: [
+      ...base,
+      {
+        role: 'button',
+        name: '上传和工具',
+        onClick() {
+          page.setElements([...base, { role: 'menuitemcheckbox', name: '制作图片', disabled: true }]);
+        },
+      },
+    ],
+  });
+  const res = await selectCreationTool(page, 'image', { settleMs: 50, pollMs: 5 });
+  assert.equal(res.ok, false);
+  assert.equal(res.status, 'auth_required');
+});
+
+test('gemini-ui: waitForGenerationResult keeps waiting while the live turn only shows its screen-reader label or progress text', async () => {
+  const page = createFakePage({
+    url: 'https://gemini.google.com/app/live1',
+    elements: [{ tag: 'model-response', text: 'Gemini 说' }],
+  });
+  setTimeout(() => {
+    page.setElements([{ tag: 'model-response', text: 'Gemini 说\n正在制作图片…' }]);
+  }, 40);
+  setTimeout(() => {
+    page.setElements([
+      {
+        tag: 'model-response',
+        text: 'Gemini 说',
+        children: [
+          { tag: 'generated-image', children: [{ tag: 'img', alt: 'A cat' }] },
+          { role: 'button', name: '下载完整尺寸的图片' },
+          { tag: 'message-actions' },
+        ],
+      },
+    ]);
+  }, 90);
+  const res = await waitForGenerationResult(page, { target: 'image', timeoutMs: 1000, pollMs: 5 });
+  assert.equal(res.status, 'ready');
+  assert.equal(res.replyText, '');
+
+  const textPage = createFakePage({
+    url: 'https://gemini.google.com/app/live2',
+    elements: [{ tag: 'model-response', text: 'Gemini said\nHere is an idea', children: [{ tag: 'message-actions' }] }],
+  });
+  const textRes = await waitForGenerationResult(textPage, { target: 'image', timeoutMs: 200, pollMs: 5 });
+  assert.equal(textRes.status, 'error');
+  assert.equal(textRes.replyText, 'Here is an idea');
 });

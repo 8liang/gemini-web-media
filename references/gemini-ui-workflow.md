@@ -7,6 +7,7 @@ All three backends (`playwright`, `t3-preview`, `chrome-mcp`) MUST follow these 
 1. **Navigate to Gemini Web:** Open `https://gemini.google.com/app`.
 2. **Check Auth & Challenge Gates:**
    - If redirected off `gemini.google.com` (e.g., `accounts.google.com`) or a prominent Sign in / 登录 control appears → stop immediately and return `auth_required`.
+   - A visible composer does not prove the user is signed in: signed-out Gemini renders one too, before the 登录 / Sign in button appears. Wait for the account avatar or a sign-in control.
    - If CAPTCHA, `/challenge`, `google.com/sorry`, `Verify you are human`, or 2-step verification appears → stop immediately and return `challenge_required`.
    - When signed in, optionally inspect the top-right Google Account avatar `aria-label` (display name / email hint) to verify the expected account without reading cookies or storage secrets.
 3. **Ensure a Fresh New Chat:**
@@ -18,6 +19,7 @@ All three backends (`playwright`, `t3-preview`, `chrome-mcp`) MUST follow these 
      - `video`: `制作视频` / `生成视频` / `Create video` / `Create videos` / `Generate video`
      - `music`: `制作音乐` / `生成音乐` / `Create music` / `Generate music`
    - If not visible in the top-level menu, click **更多工具** / **More tools** and search the expanded menu.
+   - If every tool is greyed out and a 登录 / Sign in control is visible, the page is signed out: return `auth_required`.
    - If the tool item is missing or disabled, stop immediately and return `tool_unavailable` (NEVER fall back to plain chat or switch model/mode selectors).
    - **Mandatory Selection Verification:** After clicking the tool item, verify the tool menu closes and an active tool chip/indicator for that tool appears near the composer before entering the prompt.
 5. **Submit the Prompt Verbatim:**

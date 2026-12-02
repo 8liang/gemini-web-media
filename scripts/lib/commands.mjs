@@ -672,6 +672,18 @@ export async function runGenerate(opts = {}, deps = {}) {
               });
             }
 
+            if (toolRes?.status === 'auth_required') {
+              return buildGenerateFailure({
+                status: 'auth_required',
+                account,
+                target,
+                prompt,
+                chatUrl: safePageUrl(page) ?? lastUrl,
+                actionRequired: `Account "${account}" is not signed in. Run auth login --account ${account}.`,
+                error: toolRes.error ?? 'Authentication required.',
+              });
+            }
+
             return buildGenerateFailure({
               status: 'tool_unavailable',
               account,
