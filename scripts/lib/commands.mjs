@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   DEFAULT_TIMEOUTS_SEC,
   GEMINI_URL,
@@ -592,6 +593,27 @@ export async function runGenerate(opts = {}, deps = {}) {
     });
   }
 
+  let maxAttempts = 2;
+  {
+    const raw = opts?.maxAttempts ?? opts?.['max-attempts'];
+    if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+      const parsed = Number(raw);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 5) {
+        return buildGenerateFailure({
+          status: 'error',
+          account,
+          target,
+          prompt,
+          error: 'maxAttempts must be an integer between 1 and 5',
+        });
+      }
+      maxAttempts = parsed;
+    }
+  }
+  const retryDelayMs = Number.isFinite(Number(opts?.retryDelayMs))
+    ? Math.max(0, Number(opts.retryDelayMs))
+    : 5000;
+
   const envCheck = await checkPlaywrightAndChrome(env, deps);
   if (!envCheck.ok) {
     return buildGenerateFailure({
@@ -652,101 +674,135 @@ export async function runGenerate(opts = {}, deps = {}) {
             });
           }
 
-          log('Ensuring a clean New Chat...');
-          await ensureNewChatFn(page);
-          lastUrl = safePageUrl(page) ?? lastUrl;
+          for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+            if (attempt > 1) {
+              log(`Gemini reported a transient error; retrying (attempt ${attempt}/${maxAttempts})...`);
+            }
 
-          log(`Selecting "${target}" creation tool...`);
-          const toolRes = await selectToolFn(page, target);
-          if (!toolRes?.ok) {
-            if (toolRes?.status === 'ui_changed') {
-              await captureDiagnosticsSafely(deps, page, diagnosticsDir, `generate-${target}-ui-changed`);
+            log('Ensuring a clean New Chat...');
+            await ensureNewChatFn(page);
+            lastUrl = safePageUrl(page) ?? lastUrl;
+
+            log(`Selecting "${target}" creation tool...`);
+            const toolRes = await selectToolFn(page, target);
+            if (!toolRes?.ok) {
+              if (toolRes?.status === 'ui_changed') {
+                await captureDiagnosticsSafely(deps, page, diagnosticsDir, `generate-${target}-ui-changed`);
+                return buildGenerateFailure({
+                  status: 'ui_changed',
+                  account,
+                  target,
+                  prompt,
+                  chatUrl: safePageUrl(page) ?? lastUrl,
+                  actionRequired: `Gemini UI changed while selecting "${target}". Inspect diagnostics in ${diagnosticsDir}.`,
+                  error: toolRes.error ?? 'Gemini UI changed.',
+                });
+              }
+
+              if (toolRes?.status === 'auth_required') {
+                return buildGenerateFailure({
+                  status: 'auth_required',
+                  account,
+                  target,
+                  prompt,
+                  chatUrl: safePageUrl(page) ?? lastUrl,
+                  actionRequired: `Account "${account}" is not signed in. Run auth login --account ${account}.`,
+                  error: toolRes.error ?? 'Authentication required.',
+                });
+              }
+
               return buildGenerateFailure({
-                status: 'ui_changed',
+                status: 'tool_unavailable',
                 account,
                 target,
                 prompt,
                 chatUrl: safePageUrl(page) ?? lastUrl,
-                actionRequired: `Gemini UI changed while selecting "${target}". Inspect diagnostics in ${diagnosticsDir}.`,
-                error: toolRes.error ?? 'Gemini UI changed.',
+                actionRequired: `Creation tool "${target}" is unavailable for account "${account}".`,
+                error: toolRes?.error ?? `Creation tool "${target}" is unavailable.`,
               });
             }
 
-            if (toolRes?.status === 'auth_required') {
+            log('Submitting prompt verbatim...');
+            await submitPromptFn(page, prompt);
+
+            log(`Waiting for ${target} generation...`);
+            const genRes = await waitGenFn(page, {
+              target,
+              timeoutMs,
+              pollMs: opts?.pollMs,
+            });
+            lastUrl = genRes?.chatUrl || safePageUrl(page) || lastUrl;
+
+            if (genRes?.status === 'quota_exceeded') {
               return buildGenerateFailure({
-                status: 'auth_required',
+                status: 'quota_exceeded',
                 account,
                 target,
                 prompt,
-                chatUrl: safePageUrl(page) ?? lastUrl,
-                actionRequired: `Account "${account}" is not signed in. Run auth login --account ${account}.`,
-                error: toolRes.error ?? 'Authentication required.',
+                chatUrl: lastUrl,
+                replyText: genRes.replyText ?? '',
+                actionRequired: 'Account quota exceeded. Switch accounts with auth use or retry later.',
+                error: genRes.error ?? 'Quota exceeded.',
               });
             }
 
-            return buildGenerateFailure({
-              status: 'tool_unavailable',
-              account,
-              target,
-              prompt,
-              chatUrl: safePageUrl(page) ?? lastUrl,
-              actionRequired: `Creation tool "${target}" is unavailable for account "${account}".`,
-              error: toolRes?.error ?? `Creation tool "${target}" is unavailable.`,
-            });
-          }
+            if (genRes?.status === 'policy_refused') {
+              return buildGenerateFailure({
+                status: 'policy_refused',
+                account,
+                target,
+                prompt,
+                chatUrl: lastUrl,
+                replyText: genRes.replyText ?? '',
+                actionRequired: 'Gemini refused the prompt due to safety or content policy.',
+                error: genRes.error ?? 'Generation refused by safety/content policy.',
+              });
+            }
 
-          log('Submitting prompt verbatim...');
-          await submitPromptFn(page, prompt);
+            if (genRes?.status === 'timeout') {
+              await captureDiagnosticsSafely(deps, page, diagnosticsDir, `generate-${target}-timeout`);
+              return buildGenerateFailure({
+                status: 'timeout',
+                account,
+                target,
+                prompt,
+                chatUrl: lastUrl,
+                replyText: genRes.replyText ?? '',
+                actionRequired: 'Generation timed out. Check chatUrl in browser to see if generation finished.',
+                error: genRes.error ?? 'Timed out waiting for generation.',
+              });
+            }
 
-          log(`Waiting for ${target} generation...`);
-          const genRes = await waitGenFn(page, {
-            target,
-            timeoutMs,
-            pollMs: opts?.pollMs,
-          });
-          lastUrl = genRes?.chatUrl || safePageUrl(page) || lastUrl;
+            if (genRes?.status === 'ready') {
+              log('Downloading generated media...');
+              const files = await downloadFn(page, {
+                target,
+                outputDir,
+                output,
+                cwd,
+                now: opts?.now,
+              });
 
-          if (genRes?.status === 'quota_exceeded') {
-            return buildGenerateFailure({
-              status: 'quota_exceeded',
-              account,
-              target,
-              prompt,
-              chatUrl: lastUrl,
-              replyText: genRes.replyText ?? '',
-              actionRequired: 'Account quota exceeded. Switch accounts with auth use or retry later.',
-              error: genRes.error ?? 'Quota exceeded.',
-            });
-          }
+              return buildResult({
+                status: 'ok',
+                backend: 'playwright',
+                account,
+                target,
+                prompt,
+                chatUrl: lastUrl,
+                files,
+                replyText: genRes.replyText ?? '',
+                actionRequired: null,
+                error: null,
+              });
+            }
 
-          if (genRes?.status === 'policy_refused') {
-            return buildGenerateFailure({
-              status: 'policy_refused',
-              account,
-              target,
-              prompt,
-              chatUrl: lastUrl,
-              replyText: genRes.replyText ?? '',
-              actionRequired: 'Gemini refused the prompt due to safety or content policy.',
-              error: genRes.error ?? 'Generation refused by safety/content policy.',
-            });
-          }
+            const canRetry = genRes?.retryable === true && attempt < maxAttempts;
+            if (canRetry) {
+              await delay(retryDelayMs);
+              continue;
+            }
 
-          if (genRes?.status === 'timeout') {
-            await captureDiagnosticsSafely(deps, page, diagnosticsDir, `generate-${target}-timeout`);
-            return buildGenerateFailure({
-              status: 'timeout',
-              account,
-              target,
-              prompt,
-              chatUrl: lastUrl,
-              replyText: genRes.replyText ?? '',
-              actionRequired: 'Generation timed out. Check chatUrl in browser to see if generation finished.',
-              error: genRes.error ?? 'Timed out waiting for generation.',
-            });
-          }
-
-          if (genRes?.status !== 'ready') {
             return buildGenerateFailure({
               status: 'error',
               account,
@@ -758,26 +814,13 @@ export async function runGenerate(opts = {}, deps = {}) {
             });
           }
 
-          log('Downloading generated media...');
-          const files = await downloadFn(page, {
-            target,
-            outputDir,
-            output,
-            cwd,
-            now: opts?.now,
-          });
-
-          return buildResult({
-            status: 'ok',
-            backend: 'playwright',
+          return buildGenerateFailure({
+            status: 'error',
             account,
             target,
             prompt,
-            chatUrl: lastUrl,
-            files,
-            replyText: genRes.replyText ?? '',
-            actionRequired: null,
-            error: null,
+            chatUrl: safePageUrl(page) ?? lastUrl,
+            error: 'Generation attempts exhausted.',
           });
         } catch (err) {
           return buildGenerateFailure({

@@ -1127,6 +1127,7 @@ export async function waitForGenerationResult(page, opts) {
         status: 'error',
         replyText: obs.replyText,
         chatUrl,
+        retryable: true,
         error: obs.replyText || 'Gemini reported an error while generating.',
       };
     }

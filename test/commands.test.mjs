@@ -289,6 +289,113 @@ test('runGenerate executes canonical 7-step flow, preserves verbatim prompt, and
   }
 });
 
+test('runGenerate retries once on a Gemini transient error and succeeds on the second attempt', async () => {
+  const home = makeTempDir('gwm-cmd-gen-retry-');
+  const outDir = makeTempDir('gwm-cmd-gen-retry-out-');
+  try {
+    await upsertAccount(home, 'default', { setActiveIfEmpty: true });
+    const events = [];
+    let waitCalls = 0;
+    const { deps, getCloseCalls } = createFakeBrowserDeps(events, {
+      waitForGenerationResult: async () => {
+        events.push('waitForGenerationResult');
+        waitCalls += 1;
+        if (waitCalls === 1) {
+          return {
+            status: 'error',
+            replyText: 'Something went wrong. Please try again later.',
+            chatUrl: 'https://gemini.google.com/app/attempt-1',
+            retryable: true,
+            error: 'Something went wrong. Please try again later.',
+          };
+        }
+        return {
+          status: 'ready',
+          replyText: 'Your video is ready!',
+          chatUrl: 'https://gemini.google.com/app/attempt-2',
+        };
+      },
+    });
+
+    const res = await runGenerate(
+      { target: 'video', prompt: 'a paper boat', outputDir: outDir, homeDir: home, retryDelayMs: 0 },
+      deps,
+    );
+
+    assert.equal(res.status, 'ok');
+    assert.equal(res.chatUrl, 'https://gemini.google.com/app/attempt-2');
+    assert.equal(waitCalls, 2);
+    assert.equal(getCloseCalls(), 1);
+    assert.deepEqual(
+      events.filter((e) => e === 'ensureNewChat' || e === 'selectCreationTool:video' || e === 'submitVerbatimPrompt:a paper boat' || e === 'waitForGenerationResult' || e === 'downloadGeneratedMedia'),
+      [
+        'ensureNewChat',
+        'selectCreationTool:video',
+        'submitVerbatimPrompt:a paper boat',
+        'waitForGenerationResult',
+        'ensureNewChat',
+        'selectCreationTool:video',
+        'submitVerbatimPrompt:a paper boat',
+        'waitForGenerationResult',
+        'downloadGeneratedMedia',
+      ],
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('runGenerate honors maxAttempts 1 and reports the transient error without retrying', async () => {
+  const home = makeTempDir('gwm-cmd-gen-noretry-');
+  try {
+    await upsertAccount(home, 'default', { setActiveIfEmpty: true });
+    const events = [];
+    let waitCalls = 0;
+    const { deps, getCloseCalls } = createFakeBrowserDeps(events, {
+      waitForGenerationResult: async () => {
+        waitCalls += 1;
+        return {
+          status: 'error',
+          replyText: "I wasn't able to generate the audio track directly right now.",
+          chatUrl: 'https://gemini.google.com/app/failed-music',
+          retryable: true,
+          error: "I wasn't able to generate the audio track directly right now.",
+        };
+      },
+    });
+
+    const res = await runGenerate(
+      { target: 'music', prompt: 'a tune', homeDir: home, maxAttempts: 1, retryDelayMs: 0 },
+      deps,
+    );
+
+    assert.equal(res.status, 'error');
+    assert.equal(res.chatUrl, 'https://gemini.google.com/app/failed-music');
+    assert.match(res.error, /wasn't able to generate/);
+    assert.equal(waitCalls, 1);
+    assert.equal(getCloseCalls(), 1);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('runGenerate rejects maxAttempts outside 1..5', async () => {
+  const home = makeTempDir('gwm-cmd-gen-badattempts-');
+  try {
+    await upsertAccount(home, 'default', { setActiveIfEmpty: true });
+    const { deps } = createFakeBrowserDeps([]);
+    const res = await runGenerate(
+      { target: 'image', prompt: 'hi', homeDir: home, maxAttempts: 9 },
+      deps,
+    );
+    assert.equal(res.status, 'error');
+    assert.match(res.error, /maxAttempts/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('runGenerate handles all halting statuses, captureDiagnostics, and lock conflicts', async () => {
   const home = makeTempDir('gwm-cmd-gen-err-');
   try {

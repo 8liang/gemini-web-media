@@ -9,7 +9,7 @@ Generate `image`, `video`, or `music` media through `https://gemini.google.com/a
 
 ## Contract
 
-- **Inputs:** `target` (`image` | `video` | `music`), `prompt` (sent verbatim), optional `backend` (`auto` | `playwright` | `t3-preview` | `chrome-mcp`), `account`, `outputDir` / `output`, `timeoutSeconds` (defaults: `image: 180`, `music: 300`, `video: 480`).
+- **Inputs:** `target` (`image` | `video` | `music`), `prompt` (sent verbatim), optional `backend` (`auto` | `playwright` | `t3-preview` | `chrome-mcp`), `account`, `outputDir` / `output`, `timeoutSeconds` (defaults: `image: 180`, `music: 300`, `video: 480`), `maxAttempts` (1–5, default 2).
 - **Outputs:** JSON object with `status`, `backend`, `account`, `target`, `prompt`, `chatUrl`, `files` (`path`, `filename`, `mimeType`, `sizeBytes`), `replyText`, `actionRequired`, `error`.
 - **Allowed `status` values (exact 9):** `ok`, `auth_required`, `challenge_required`, `quota_exceeded`, `policy_refused`, `tool_unavailable`, `ui_changed`, `timeout`, `error`.
 
@@ -30,6 +30,7 @@ Generate `image`, `video`, or `music` media through `https://gemini.google.com/a
 - **No script mutation or private RPCs:** Never inject JS, hook `fetch`/`XHR`, spoof `navigator.webdriver`, or replay private endpoints.
 - **User-owned auth:** Never probe `storageState`, export cookies/Keychain secrets, auto-fill passwords, or bypass CAPTCHA/2FA. Return `auth_required` or `challenge_required` for user handoff.
 - **Verified downloads only:** Never return `ok` without at least one downloaded file (`sizeBytes > 0`).
+- **Transient retry only:** Retry a fresh chat only when the completed reply is a Gemini transient error (`Something went wrong`, `I can't generate ... directly`). Never retry `policy_refused`, `quota_exceeded`, `timeout`, or `tool_unavailable`.
 
 ## Anti-Rationalization Table
 

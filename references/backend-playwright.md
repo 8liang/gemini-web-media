@@ -21,7 +21,7 @@ node scripts/gemini-web-media.mjs generate \
   --target <image|video|music> \
   (--prompt <text> | --prompt-file <path> | --prompt -) \
   [--account <name>] [--output-dir <dir>] [--output <file>] \
-  [--timeout <sec>] [--headed] [--backend <auto|playwright>]
+  [--timeout <sec>] [--max-attempts <n>] [--headed] [--backend <auto|playwright>]
 ```
 
 - Use `--prompt-file <path>` or `--prompt -` (stdin) for multiline prompts, quotes, or special characters so the shell never alters the verbatim prompt.
@@ -34,6 +34,7 @@ node scripts/gemini-web-media.mjs generate \
 2. The user signs in manually (password, Passkey, Touch ID, 2FA, or Google account switch) and closes that Chrome window when Gemini loads.
 3. Upon window exit, `auth login` launches Playwright headless with `channel: 'chrome'` and `ignoreDefaultArgs: ['--use-mock-keychain']` so macOS Keychain cookies persist and match stock Chrome, verifies `inspectAuthState`, and updates `config.json`.
 4. To switch accounts, run `node scripts/gemini-web-media.mjs auth use <account>` or pass `--account <name>` directly to `generate`.
+5. Transient Gemini errors (`Something went wrong`, capability refusals) are retried once by default in a fresh chat; set `--max-attempts 1` to disable or up to `5`. Policy/quota/timeout failures are never retried.
 
 ## State Directory Layout (`${GEMINI_WEB_MEDIA_HOME:-~/.gemini-web-media}`)
 

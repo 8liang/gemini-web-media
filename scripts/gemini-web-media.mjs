@@ -24,7 +24,7 @@ Usage:
     --target <image|video|music> \\
     (--prompt <text> | --prompt-file <path> | --prompt -) \\
     [--account <name>] [--output-dir <dir>] [--output <file>] \\
-    [--timeout <sec>] [--headed] [--backend <auto|playwright>]
+    [--timeout <sec>] [--max-attempts <n>] [--headed] [--backend <auto|playwright>]
 
   node scripts/gemini-web-media.mjs downloads snapshot [--download-dir <dir>] [--output <file>]
   node scripts/gemini-web-media.mjs downloads collect \\
@@ -42,6 +42,7 @@ async function dispatchAuth(subcommand, positionals, flags) {
         account: flags.account,
         label: flags.label,
         timeoutSec: flags.timeout,
+        maxAttempts: flags['max-attempts'],
         headed: Boolean(flags.headed),
       });
     case 'list':
