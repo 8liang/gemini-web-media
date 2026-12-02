@@ -1,4 +1,5 @@
 node_modules/
 gemini-web-media-output/
+.playwright-mcp/
 .DS_Store
 *.log

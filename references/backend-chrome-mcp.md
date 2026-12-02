@@ -6,6 +6,24 @@ Use mounted Chrome MCP tools (`chrome-devtools-mcp` or `@playwright/mcp`) when s
 
 Before starting, confirm one of the MCP servers is actually mounted in the current harness (its tools should be callable, e.g. `new_page` / `browser_navigate`). If neither is mounted, do not simulate one with shell scripts or silently fall back to another backend: return `status: "error"` with `actionRequired` asking the user to mount `chrome-devtools-mcp` or `@playwright/mcp`.
 
+## Mounting `@playwright/mcp` Safely (`scripts/chrome-mcp-server.mjs`)
+
+Use the bundled wrapper as the MCP server command (or the equivalent manual steps):
+
+```bash
+node scripts/chrome-mcp-server.mjs
+```
+
+It launches **stock Google Chrome** with the signed-in profile and `--remote-debugging-port`, then starts `@playwright/mcp --cdp-endpoint http://127.0.0.1:9333`. Environment variables:
+
+- `GEMINI_WEB_MEDIA_ACCOUNT` (default `personal`) or `GEMINI_CHROME_PROFILE_DIR` for an explicit profile.
+- `GEMINI_CHROME_CDP_PORT` (default `9333`).
+- `GEMINI_PLAYWRIGHT_MCP_CLI` — absolute path to `@playwright/mcp/cli.js` when `playwright-mcp` is not on the agent's `PATH`.
+
+**Critical:** never start `@playwright/mcp --user-data-dir <signed-in profile>` directly. Playwright's default mock keychain cannot decrypt the profile's cookies and a real run cleared the whole cookie DB (signing the account out). Always attach over CDP to a normally launched Chrome, as the wrapper does.
+
+Newly added MCP servers are mounted when the agent session starts; an already-running conversation may need a new session before its `browser_*` tools appear.
+
 ## Tool Mapping (`chrome-devtools-mcp` vs `@playwright/mcp`)
 
 | Action | `chrome-devtools-mcp` | `@playwright/mcp` |
@@ -49,3 +67,5 @@ Chrome MCP does not stream Playwright download events directly, so capture downl
      [--mode <copy|move>] [--min-files <n>] [--timeout <sec>]
    ```
 5. Return the unified contract JSON with `backend: "chrome-mcp"`, `chatUrl`, `files`, `replyText`, and `status: "ok"`.
+
+With CDP-attached Chrome, the download uses Chrome's own download directory (`~/Downloads` by default); `@playwright/mcp` does not emit its own download event or `Downloaded file ... to ...` line in this mode. Do not wait for MCP download output — use the snapshot/collect helpers above.
