@@ -138,7 +138,9 @@ export function classifyResponseOutcome(obs) {
     return 'generating';
   }
 
-  const lowerReply = String(obs?.replyText || '').toLowerCase();
+  const lowerReply = String(obs?.replyText || '')
+    .toLowerCase()
+    .replace(/[’‘]/g, "'");
   if (obs?.hasMedia && obs?.hasDownloadButton) {
     return 'ready';
   }
@@ -1051,8 +1053,8 @@ async function observeGenerationState(page, target) {
   let hasDownloadButton = downloadButtons.length > 0;
   let hasMedia = await detectGeneratedMedia(page, target, latestTurn, hasDownloadButton);
 
-  // A completed turn can render its caption before the lazily loaded image. Scroll the turn into view
-  // once so the browser loads the blob image and reveals its native download button.
+  // A completed turn can render its caption before the lazily loaded image. While media is missing,
+  // scroll the turn into view so the browser loads the blob image and reveals its native download button.
   if (isComplete && !hasMedia && latestTurn && typeof latestTurn.scrollIntoViewIfNeeded === 'function') {
     try {
       await latestTurn.scrollIntoViewIfNeeded({ timeout: 2000 });

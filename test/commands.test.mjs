@@ -436,6 +436,69 @@ test('runGenerate maps a raw ProcessSingleton launch failure to an actionable pr
   }
 });
 
+test('runGenerate reports a concurrent account lock before inspecting the profile', async () => {
+  const home = makeTempDir('gwm-cmd-gen-lockorder-');
+  try {
+    await upsertAccount(home, 'default', { setActiveIfEmpty: true });
+    const lock = await acquireAccountLock(home, 'default', { command: 'generate:image' });
+    try {
+      let profileChecks = 0;
+      const { deps } = createFakeBrowserDeps([], {
+        isProfileInUse: async () => {
+          profileChecks += 1;
+          return { inUse: true, pid: 4242 };
+        },
+      });
+      const res = await runGenerate({ target: 'image', prompt: 'hi', homeDir: home }, deps);
+
+      assert.equal(res.status, 'error');
+      assert.match(res.error, /locked/i);
+      assert.doesNotMatch(res.error, /profile/i);
+      assert.equal(profileChecks, 0);
+    } finally {
+      await lock.release();
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('auth status and auth login map a raw ProcessSingleton failure to an actionable error', async () => {
+  const home = makeTempDir('gwm-cmd-auth-singleton-');
+  try {
+    await upsertAccount(home, 'work', { setActiveIfEmpty: true });
+    const singletonError = () =>
+      new Error(
+        'browserType.launchPersistentContext: Failed to create a ProcessSingleton for your profile directory.',
+      );
+
+    const statusDeps = createFakeBrowserDeps([], {
+      launchPlaywrightContext: async () => {
+        throw singletonError();
+      },
+    }).deps;
+    const statusRes = await runAuthStatus({ account: 'work', homeDir: home }, statusDeps);
+    assert.equal(statusRes.status, 'error');
+    assert.match(statusRes.error, /already in use/i);
+    assert.match(statusRes.actionRequired, /Close that Chrome window/);
+    assert.doesNotMatch(statusRes.actionRequired, /ProcessSingleton/);
+
+    const loginDeps = createFakeBrowserDeps([], {
+      spawnNativeChromeForLogin: async () => ({ exitCode: 0, timedOut: false }),
+      launchPlaywrightContext: async () => {
+        throw singletonError();
+      },
+    }).deps;
+    const loginRes = await runAuthLogin({ account: 'work', homeDir: home }, loginDeps);
+    assert.equal(loginRes.status, 'error');
+    assert.match(loginRes.error, /already in use/i);
+    assert.match(loginRes.actionRequired, /Close that Chrome window/);
+    assert.doesNotMatch(loginRes.actionRequired, /ProcessSingleton/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('runGenerate handles all halting statuses, captureDiagnostics, and lock conflicts', async () => {
   const home = makeTempDir('gwm-cmd-gen-err-');
   try {

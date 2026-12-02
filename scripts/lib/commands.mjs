@@ -48,9 +48,23 @@ import {
 
 const DEFAULT_LOGIN_TIMEOUT_SEC = 600;
 const DEFAULT_COLLECT_TIMEOUT_SEC = 60;
+const PROFILE_IN_USE_RE = /ProcessSingleton|SingletonLock|profile is already in use/i;
 
 function defaultLog(message) {
   process.stderr.write(`${message}\n`);
+}
+
+export function isProfileInUseError(message) {
+  return PROFILE_IN_USE_RE.test(String(message ?? ''));
+}
+
+function profileInUseActionRequired(profileDir, { suggestChromeMcp = false } = {}) {
+  const base =
+    `Chrome profile "${profileDir}" is in use by another instance. ` +
+    'Close that Chrome window (for example the chrome-mcp session) and retry.';
+  return suggestChromeMcp
+    ? `${base} Alternatively, run generation with backend=chrome-mcp instead of the local Playwright CLI.`
+    : base;
 }
 
 function getEnv(opts, deps) {
@@ -195,6 +209,7 @@ export async function runAuthLogin(opts = {}, deps = {}) {
       error: err.message,
     };
   }
+  const profileDir = getProfileDir(homeDir, account);
 
   const envCheck = await checkPlaywrightAndChrome(env, deps, { requireChromeForLauncher: true });
   if (!envCheck.ok) {
@@ -215,7 +230,6 @@ export async function runAuthLogin(opts = {}, deps = {}) {
 
   try {
     return await lockFn(homeDir, account, { command: 'auth login' }, async () => {
-      const profileDir = getProfileDir(homeDir, account);
       fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
 
       log(`Launching native Chrome for account "${account}"...`);
@@ -295,13 +309,24 @@ export async function runAuthLogin(opts = {}, deps = {}) {
       });
     });
   } catch (err) {
+    const message = err?.message ?? String(err);
+    if (isProfileInUseError(message)) {
+      return {
+        status: 'error',
+        account,
+        state: null,
+        emailHint: null,
+        actionRequired: profileInUseActionRequired(profileDir),
+        error: 'Chrome profile is already in use by another instance.',
+      };
+    }
     return {
       status: 'error',
       account,
       state: null,
       emailHint: null,
       actionRequired: null,
-      error: err?.message ?? String(err),
+      error: message,
     };
   }
 }
@@ -432,6 +457,18 @@ export async function runAuthStatus(opts = {}, deps = {}) {
       }),
     );
   } catch (err) {
+    const message = err?.message ?? String(err);
+    if (isProfileInUseError(message)) {
+      return {
+        status: 'error',
+        account,
+        state: null,
+        emailHint: null,
+        url: null,
+        actionRequired: profileInUseActionRequired(profileDir),
+        error: 'Chrome profile is already in use by another instance.',
+      };
+    }
     return {
       status: 'error',
       account,
@@ -439,7 +476,7 @@ export async function runAuthStatus(opts = {}, deps = {}) {
       emailHint: null,
       url: null,
       actionRequired: null,
-      error: err?.message ?? String(err),
+      error: message,
     };
   }
 }
@@ -640,27 +677,30 @@ export async function runGenerate(opts = {}, deps = {}) {
   const cwd = opts?.cwd ?? process.cwd();
 
   const profileInUseFn = deps?.isProfileInUse ?? isProfileInUse;
-  try {
-    const profileState = await profileInUseFn(profileDir);
-    if (profileState?.inUse) {
-      return buildGenerateFailure({
-        status: 'error',
-        account,
-        target,
-        prompt,
-        actionRequired:
-          `Chrome profile "${profileDir}" is in use by PID ${profileState.pid}. ` +
-          'Close that Chrome window (for example the chrome-mcp session), or use backend=chrome-mcp instead of playwright.',
-        error: `Chrome profile is already in use by another instance (PID ${profileState.pid}).`,
-      });
-    }
-  } catch {
-    // Preflight is best-effort; let Playwright surface its own launch error if this check fails.
-  }
 
   try {
-    return await lockFn(homeDir, account, { command: `generate:${target}` }, async () =>
-      withPlaywrightPage(deps, { profileDir, headed: Boolean(opts?.headed) }, async (page) => {
+    return await lockFn(homeDir, account, { command: `generate:${target}` }, async () => {
+      // Run the profile preflight only after the account lock: a concurrent CLI run owns both the lock
+      // and its headless Chrome, and must be reported as a lock conflict, not as a Chrome to close.
+      try {
+        const profileState = await profileInUseFn(profileDir);
+        if (profileState?.inUse) {
+          return buildGenerateFailure({
+            status: 'error',
+            account,
+            target,
+            prompt,
+            actionRequired:
+              `Chrome profile "${profileDir}" is in use by PID ${profileState.pid}. ` +
+              'Close that Chrome window (for example the chrome-mcp session), or use backend=chrome-mcp instead of playwright.',
+            error: `Chrome profile is already in use by another instance (PID ${profileState.pid}).`,
+          });
+        }
+      } catch {
+        // Preflight is best-effort; let Playwright surface its own launch error if this check fails.
+      }
+
+      return withPlaywrightPage(deps, { profileDir, headed: Boolean(opts?.headed) }, async (page) => {
         let lastUrl = null;
         try {
           log(`Opening ${GEMINI_URL} for account "${account}"...`);
@@ -856,19 +896,17 @@ export async function runGenerate(opts = {}, deps = {}) {
             error: err?.message ?? String(err),
           });
         }
-      }),
-    );
+      });
+    });
   } catch (err) {
     const message = err?.message ?? String(err);
-    if (/ProcessSingleton|SingletonLock|profile is already in use/i.test(message)) {
+    if (isProfileInUseError(message)) {
       return buildGenerateFailure({
         status: 'error',
         account,
         target,
         prompt,
-        actionRequired:
-          `Chrome profile "${profileDir}" is in use by another instance. ` +
-          'Close that Chrome window (for example the chrome-mcp session), or use backend=chrome-mcp instead of playwright.',
+        actionRequired: profileInUseActionRequired(profileDir, { suggestChromeMcp: true }),
         error: 'Chrome profile is already in use by another instance.',
       });
     }

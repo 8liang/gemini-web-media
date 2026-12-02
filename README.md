@@ -93,8 +93,11 @@ Environment variables:
 - `GEMINI_CHROME_CDP_PORT` (default `9333`)
 - `GEMINI_PLAYWRIGHT_MCP_CLI` (absolute path to `@playwright/mcp/cli.js` when it is not on `PATH`)
 - `GEMINI_MCP_ACTION_TIMEOUT_MS` (default `15000`; Gemini's animated controls exceed MCP's 5s default)
+- `GEMINI_CHROME_CLOSE_ON_EXIT` (`1` closes a Chrome the wrapper launched when the MCP server exits; default keeps it alive)
 
 > Do **not** start `@playwright/mcp --user-data-dir` against a signed-in profile. Playwright's default mock keychain cannot decrypt those cookies and can clear them. Always attach over CDP to a normally launched Chrome.
+
+Chrome stays alive after the MCP server exits, so before attaching to an existing CDP port the wrapper resolves the PID listening on `127.0.0.1` and requires it to match the profile's own `SingletonLock` owner, cross-checked against the listener's `--user-data-dir` when that is readable. Windows Chrome has no `SingletonLock`, so there the quoted command line is authoritative. Anything the wrapper cannot prove is refused instead of silently using another account. The same check runs again after launching Chrome, so a concurrent start that loses the loopback port is refused instead of sharing the winner's browser. Switch accounts by closing the old Chrome window or by giving each account its own `GEMINI_CHROME_CDP_PORT`.
 
 ## Status Values
 
@@ -108,6 +111,7 @@ Environment variables:
 - Generated images are lazy-loaded: the caption can finish before the bitmap. The CLI scrolls the turn into view and re-checks before reporting a text-only reply.
 - Gemini can temporarily report that image/video/music generation is unavailable even when the tool chip is active; these replies are classified as transient errors and retried once instead of being reported as text-only.
 - Playwright refuses to launch if another Chrome (for example an open `chrome-mcp` session) is using the same profile, and returns an actionable `error` instead of a raw `ProcessSingleton` failure.
+- A stale `SingletonLock` whose PID was reused by an unrelated process is ignored; only a live process whose `--user-data-dir` still names the profile blocks generation.
 - T3 preview downloads land in `~/.t3/userdata/server-browser/downloads/<hash>/` with UUID names; rename using `preview_status.downloads[].fileName`.
 - Chrome MCP over CDP downloads through Chrome's own download directory (`~/Downloads` by default) and does not emit MCP download events.
 - A signed-in account may lack a creation tool entirely (e.g. a lock icon on `制作视频` that opens an upgrade paywall on free accounts); the CLI reports `tool_unavailable` instead of falling back to plain chat.

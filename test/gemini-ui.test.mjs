@@ -9,8 +9,10 @@ import {
   isPlaywrightAvailable,
   isProfileInUse,
   parseSingletonLockPid,
+  commandLineReferencesProfile,
   spawnNativeChromeForLogin,
   launchPlaywrightContext,
+  readProcessCommandLine,
 } from '../scripts/lib/chrome-launcher.mjs';
 import {
   classifyPageState,
@@ -142,7 +144,7 @@ function makeLocator(getElements) {
 function flattenTreeWithAncestors(elements, ancestors = []) {
   const result = [];
   for (const el of elements) {
-    if (!el || el.visible === false) continue;
+    if (!el) continue;
     result.push({ el, ancestors });
     if (Array.isArray(el.children) && el.children.length > 0) {
       result.push(...flattenTreeWithAncestors(el.children, [...ancestors, el]));
@@ -207,7 +209,6 @@ function matchSelector(elements, selector) {
   const parts = selector.split(',').map((s) => s.trim()).filter(Boolean);
   const out = [];
   for (const { el, ancestors } of flattenTreeWithAncestors(elements)) {
-    if (el.visible === false) continue;
     const matched = parts.some((part) => {
       if (el.selectors?.includes(part)) return true;
       const tokens = part.match(/(?:[^\s\[]+|\[[^\]]*\])+/g) ?? [];
@@ -413,8 +414,40 @@ test('chrome-launcher: isProfileInUse detects a live SingletonLock owner and ign
   const live = await isProfileInUse('/tmp/profile', {
     readlink: async () => 'MacBook-Pro-4242',
     kill: () => {},
+    getCommandLine: async () => '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/tmp/profile',
   });
   assert.deepEqual(live, { inUse: true, pid: 4242 });
+
+  const reusedPid = await isProfileInUse('/tmp/profile', {
+    readlink: async () => 'MacBook-Pro-4242',
+    kill: () => {},
+    getCommandLine: async () => '/usr/bin/some-unrelated-process --flag',
+  });
+  assert.deepEqual(reusedPid, { inUse: false, pid: null });
+
+  const unreadableCommandLine = await isProfileInUse('/tmp/profile', {
+    readlink: async () => 'MacBook-Pro-4242',
+    kill: () => {},
+    getCommandLine: async () => {
+      throw new Error('ps unavailable');
+    },
+  });
+  assert.deepEqual(unreadableCommandLine, { inUse: true, pid: 4242 });
+
+  const spacedProfile = await isProfileInUse('/tmp/work 2', {
+    readlink: async () => 'MacBook-Pro-4242',
+    kill: () => {},
+    getCommandLine: async () => 'chrome --user-data-dir=/tmp/work 2 --remote-debugging-port=9333',
+  });
+  assert.deepEqual(spacedProfile, { inUse: true, pid: 4242 });
+
+  // The shorter `/tmp/work` must not match a Chrome using `/tmp/work 2`.
+  const spacedProfileMismatch = await isProfileInUse('/tmp/work', {
+    readlink: async () => 'MacBook-Pro-4242',
+    kill: () => {},
+    getCommandLine: async () => 'chrome --user-data-dir=/tmp/work 2 --remote-debugging-port=9333',
+  });
+  assert.deepEqual(spacedProfileMismatch, { inUse: false, pid: null });
 
   const stale = await isProfileInUse('/tmp/profile', {
     readlink: async () => 'MacBook-Pro-4242',
@@ -422,6 +455,9 @@ test('chrome-launcher: isProfileInUse detects a live SingletonLock owner and ign
       const err = new Error('no such process');
       err.code = 'ESRCH';
       throw err;
+    },
+    getCommandLine: async () => {
+      throw new Error('should not be called');
     },
   });
   assert.deepEqual(stale, { inUse: false, pid: null });
@@ -434,6 +470,243 @@ test('chrome-launcher: isProfileInUse detects a live SingletonLock owner and ign
     },
   });
   assert.deepEqual(missing, { inUse: false, pid: null });
+
+  assert.equal(
+    commandLineReferencesProfile('chrome --user-data-dir=/tmp/profile', '/tmp/profile'),
+    true,
+  );
+  assert.equal(
+    commandLineReferencesProfile('chrome --user-data-dir=/tmp/profile/', '/tmp/profile'),
+    true,
+  );
+  assert.equal(
+    commandLineReferencesProfile('chrome --user-data-dir=/tmp/profile2', '/tmp/profile'),
+    false,
+  );
+  // The flag value must match in full: a nested dir, a backup copy, a sibling name, or an unrelated
+  // flag that merely contains the path must never count as this account's Chrome.
+  assert.equal(
+    commandLineReferencesProfile('chrome --user-data-dir=/tmp/profile/nested', '/tmp/profile'),
+    false,
+  );
+  assert.equal(
+    commandLineReferencesProfile('chrome --user-data-dir=/backup/tmp/profile', '/tmp/profile'),
+    false,
+  );
+  assert.equal(
+    commandLineReferencesProfile(
+      'chrome --user-data-dir=/tmp/personal --disk-cache-dir=/tmp/profile',
+      '/tmp/profile',
+    ),
+    false,
+  );
+  assert.equal(
+    commandLineReferencesProfile('chrome --user-data-dir=/tmp/profile-2', '/tmp/profile'),
+    false,
+  );
+  assert.equal(
+    commandLineReferencesProfile('chrome --no-first-run --user-data-dir=/tmp/profile', '/tmp/profile'),
+    true,
+  );
+  assert.equal(
+    commandLineReferencesProfile('chrome --user-data-dir=/tmp/profile/ --no-first-run', '/tmp/profile'),
+    true,
+  );
+  assert.equal(
+    commandLineReferencesProfile('chrome --user-data-dir /tmp/profile', '/tmp/profile'),
+    true,
+  );
+  assert.equal(
+    commandLineReferencesProfile(
+      'chrome "--user-data-dir=C:\\Users\\Jane Doe\\.gemini-web-media\\profiles\\work" --no-first-run',
+      'C:\\Users\\Jane Doe\\.gemini-web-media\\profiles\\work',
+      'win32',
+    ),
+    true,
+  );
+  assert.equal(
+    commandLineReferencesProfile('chrome --no-first-run --user-data-dir=/tmp/工作', '/tmp/工作'),
+    true,
+  );
+  // ps joins arguments with spaces and does not quote them, so the raw string must be compared
+  // literally; tokenizing would truncate these paths.
+  assert.equal(
+    commandLineReferencesProfile(
+      'chrome --user-data-dir=/x/My Data/personal --remote-debugging-port=9333',
+      '/x/My Data/personal',
+    ),
+    true,
+  );
+  assert.equal(
+    commandLineReferencesProfile(
+      'chrome --user-data-dir=/x/My Data/personal',
+      '/x/My Data/personal',
+    ),
+    true,
+  );
+  // ...but a shorter path must not match a longer one that merely starts with it.
+  assert.equal(
+    commandLineReferencesProfile(
+      'chrome --user-data-dir=/x/My Data/personal-2 --remote-debugging-port=9333',
+      '/x/My Data/personal',
+    ),
+    false,
+  );
+  // Value-quoted form used by hand-written shortcuts.
+  assert.equal(
+    commandLineReferencesProfile(
+      'chrome --user-data-dir="/tmp/my profile" --no-first-run',
+      '/tmp/my profile',
+    ),
+    true,
+  );
+  // `ps` and PowerShell end their output with a newline; a flag in last position must still match.
+  assert.equal(
+    commandLineReferencesProfile('chrome --user-data-dir=/tmp/profile\n', '/tmp/profile'),
+    true,
+  );
+  assert.equal(
+    commandLineReferencesProfile('chrome --user-data-dir=/tmp/profile\r\n', '/tmp/profile'),
+    true,
+  );
+  // Chrome's URL argument may follow the profile flag on a hand-started Chrome.
+  assert.equal(
+    commandLineReferencesProfile('chrome --user-data-dir=/tmp/profile about:blank', '/tmp/profile'),
+    true,
+  );
+  assert.equal(
+    commandLineReferencesProfile(
+      'chrome --user-data-dir=/tmp/profile https://gemini.google.com/app',
+      '/tmp/profile',
+    ),
+    true,
+  );
+  // Windows Explorer names a duplicated folder "<name> - Copy"; it is a different profile.
+  assert.equal(
+    commandLineReferencesProfile(
+      'chrome.exe "--user-data-dir=C:\\g\\work - Copy" --remote-debugging-port=9333',
+      'C:\\g\\work',
+      'win32',
+    ),
+    false,
+  );
+  assert.equal(
+    commandLineReferencesProfile(
+      'chrome.exe --user-data-dir=C:\\g\\work - Copy --remote-debugging-port=9333',
+      'C:\\g\\work',
+      'win32',
+    ),
+    false,
+  );
+  // A flag embedded in another argument is not a profile flag, and the last real flag wins.
+  assert.equal(
+    commandLineReferencesProfile(
+      'chrome --user-data-dir=/p/personal --disk-cache-dir=/x/--user-data-dir=/p/work',
+      '/p/work',
+    ),
+    false,
+  );
+  assert.equal(
+    commandLineReferencesProfile(
+      'chrome --user-data-dir=/p/work --user-data-dir=/p/personal',
+      '/p/work',
+    ),
+    false,
+  );
+  assert.equal(
+    commandLineReferencesProfile(
+      'chrome --user-data-dir=/p/work --user-data-dir=/p/personal',
+      '/p/personal',
+    ),
+    true,
+  );
+  // A whole-argument-quoted path containing " -x" is a different profile, not a flag.
+  assert.equal(
+    commandLineReferencesProfile(
+      'chrome.exe "--user-data-dir=C:\\g\\work -old" --remote-debugging-port=9333',
+      'C:\\g\\work',
+      'win32',
+    ),
+    false,
+  );
+  assert.equal(
+    commandLineReferencesProfile(
+      'chrome.exe "--user-data-dir=C:\\g\\work -old" --remote-debugging-port=9333',
+      'C:\\g\\work -old',
+      'win32',
+    ),
+    true,
+  );
+  // `ps` cannot tell where a spaced path ends; the lock already proved ownership on POSIX.
+  assert.equal(
+    commandLineReferencesProfile(
+      'chrome --user-data-dir=/x/Data -Work/personal --remote-debugging-port=9333',
+      '/x/Data -Work/personal',
+    ),
+    true,
+  );
+  // A spaced sibling is still a different profile, even when the path has a space in a parent dir.
+  assert.equal(
+    commandLineReferencesProfile(
+      'chrome --user-data-dir=/x/My Data/work copy --remote-debugging-port=9333',
+      '/x/My Data/work',
+    ),
+    false,
+  );
+  assert.equal(
+    commandLineReferencesProfile(
+      'chrome --user-data-dir=/x/My Data/work - Copy --remote-debugging-port=9333',
+      '/x/My Data/work',
+    ),
+    false,
+  );
+  // A single-dash token after a spaced path is a path continuation on POSIX (`work -old`).
+  assert.equal(
+    commandLineReferencesProfile(
+      'chrome --user-data-dir=/p/work -old --remote-debugging-port=9333',
+      '/p/work',
+    ),
+    false,
+  );
+  // A quoted argument may follow an unquoted value.
+  assert.equal(
+    commandLineReferencesProfile(
+      'chrome.exe --remote-debugging-port=9333 --user-data-dir=C:\\g\\work "https://gemini.google.com/app"',
+      'C:\\g\\work',
+      'win32',
+    ),
+    true,
+  );
+});
+
+test('chrome-launcher: readProcessCommandLine forces a UTF-8 locale so ps cannot escape non-ASCII paths', async () => {
+  const calls = [];
+  const execFile = async (command, args, opts) => {
+    calls.push({ command, args, opts });
+    return { stdout: 'chrome --user-data-dir=/tmp/工作\n' };
+  };
+
+  await readProcessCommandLine(4242, { execFile, env: {} });
+  const call = calls.at(-1);
+  assert.equal(call.command, 'ps');
+  assert.match(call.opts.env.LC_ALL, /utf-?8/i);
+
+  const utf8Env = { LANG: 'zh_CN.UTF-8' };
+  await readProcessCommandLine(4242, { execFile, env: utf8Env });
+  assert.match(calls.at(-1).opts.env.LC_ALL, /utf-?8/i);
+
+  // "UTF-8" and "en_CN.UTF-8" are not valid macOS locale names, so macOS uses a known good one.
+  const invalidLocaleEnv = { LC_CTYPE: 'UTF-8', LANG: 'C' };
+  await readProcessCommandLine(4242, { execFile, env: invalidLocaleEnv });
+  if (process.platform === 'darwin') {
+    assert.equal(calls.at(-1).opts.env.LC_ALL, 'en_US.UTF-8');
+  } else {
+    assert.match(calls.at(-1).opts.env.LC_ALL, /utf-?8/i);
+  }
+
+  const nonUtf8Env = { LANG: 'C' };
+  await readProcessCommandLine(4242, { execFile, env: nonUtf8Env });
+  assert.match(calls.at(-1).opts.env.LC_ALL, /utf-?8/i);
 });
 
 test('chrome-launcher: isPlaywrightAvailable detects playwright chromium launcher', async () => {
@@ -730,6 +1003,16 @@ test('pure classifiers: classifyPageState, classifyResponseOutcome, parseAccount
       isGenerating: false,
       isComplete: true,
       replyText: 'Because direct image generation is unavailable right now, here are two image prompts.',
+    }),
+    'transient_error',
+  );
+  assert.equal(
+    classifyResponseOutcome({
+      hasMedia: false,
+      hasDownloadButton: false,
+      isGenerating: false,
+      isComplete: true,
+      replyText: 'I can’t generate the image directly in this chat.',
     }),
     'transient_error',
   );
@@ -1042,11 +1325,13 @@ test('gemini-ui: waitForGenerationResult fails fast when the error turn is compl
 test('gemini-ui: waitForGenerationResult reveals a lazily loaded image whose caption completed first', async () => {
   const image = { tag: 'img', alt: '，AI 生成', visible: false };
   const download = { role: 'button', name: '下载完整尺寸的图片', visible: false };
+  let scrolled = false;
   const turn = {
     tag: 'model-response',
     text: 'Gemini 说\n这是一幅展现名将征战的画面。希望这幅图符合您的期待。',
     children: [image, download, { tag: 'message-actions' }],
     onScrollIntoView() {
+      scrolled = true;
       image.visible = true;
       download.visible = true;
     },
@@ -1065,6 +1350,68 @@ test('gemini-ui: waitForGenerationResult reveals a lazily loaded image whose cap
   assert.equal(res.status, 'ready');
   assert.match(res.replyText, /希望这幅图符合您的期待/);
   assert.equal(res.chatUrl, 'https://gemini.google.com/app/chat-lazy-image');
+  assert.equal(scrolled, true);
+});
+
+test('gemini-ui: waitForGenerationResult counts a media node even when Playwright reports it hidden', async () => {
+  let scrolled = false;
+  const turn = {
+    tag: 'model-response',
+    text: 'Gemini 说\n这是生成的图片。',
+    children: [
+      { tag: 'img', alt: '，AI 生成', visible: false },
+      { role: 'button', name: '下载完整尺寸的图片' },
+      { tag: 'message-actions' },
+    ],
+    onScrollIntoView() {
+      scrolled = true;
+    },
+  };
+  const page = createFakePage({
+    url: 'https://gemini.google.com/app/chat-counted-image',
+    elements: [turn],
+  });
+
+  const res = await waitForGenerationResult(page, {
+    target: 'image',
+    timeoutMs: 1000,
+    pollMs: 10,
+    textOnlyGraceMs: 0,
+  });
+  assert.equal(res.status, 'ready');
+  // The count-based check resolves the turn without needing the scroll path.
+  assert.equal(scrolled, false);
+});
+
+test('gemini-ui: waitForGenerationResult waits out the text-only grace period for late media', async () => {
+  const image = { tag: 'img', alt: '，AI 生成', visible: false };
+  const download = { role: 'button', name: '下载完整尺寸的图片', visible: false };
+  const turn = {
+    tag: 'model-response',
+    text: 'Gemini 说\n图片正在渲染。',
+    children: [{ tag: 'message-actions' }],
+  };
+  const page = createFakePage({
+    url: 'https://gemini.google.com/app/chat-grace-image',
+    elements: [turn],
+  });
+  const timer = setTimeout(() => {
+    image.visible = true;
+    download.visible = true;
+    turn.children.push(image, download);
+  }, 300);
+
+  try {
+    const res = await waitForGenerationResult(page, {
+      target: 'image',
+      timeoutMs: 3000,
+      pollMs: 10,
+      textOnlyGraceMs: 1500,
+    });
+    assert.equal(res.status, 'ready');
+  } finally {
+    clearTimeout(timer);
+  }
 });
 
 test('gemini-ui: waitForGenerationResult timeout preserves the conversation URL while still generating', async () => {

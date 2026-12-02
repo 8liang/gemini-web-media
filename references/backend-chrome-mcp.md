@@ -20,9 +20,13 @@ It launches **stock Google Chrome** with the signed-in profile and `--remote-deb
 - `GEMINI_CHROME_CDP_PORT` (default `9333`).
 - `GEMINI_PLAYWRIGHT_MCP_CLI` — absolute path to `@playwright/mcp/cli.js` when `playwright-mcp` is not on the agent's `PATH`.
 - `GEMINI_MCP_ACTION_TIMEOUT_MS` (default `15000`). Gemini's animated composer controls can exceed Playwright MCP's default 5s actionability window, producing `Timeout ... waiting for element to be visible, enabled and stable`; the wrapper passes this as `--timeout-action`.
-- `GEMINI_CHROME_CLOSE_ON_EXIT=1` closes Chrome when the MCP server exits. Default is to **keep Chrome alive**: MCP clients reconnect and restart servers between turns, and closing mid-generation aborts the turn.
+- `GEMINI_CHROME_CLOSE_ON_EXIT=1` closes a Chrome launched by the wrapper when the MCP server exits; a Chrome the wrapper only attached to is never closed, and a spawn that handed off to an already-running Chrome does not count as launched. Default is to **keep Chrome alive**: MCP clients reconnect and restart servers between turns, and closing mid-generation aborts the turn.
 
 **Critical:** never start `@playwright/mcp --user-data-dir <signed-in profile>` directly. Playwright's default mock keychain cannot decrypt the profile's cookies and a real run cleared the whole cookie DB (signing the account out). Always attach over CDP to a normally launched Chrome, as the wrapper does.
+
+Chrome is kept alive after the MCP server exits. Before attaching to an already-open CDP port, the wrapper resolves the PID listening on `127.0.0.1` and requires it to equal the owner recorded in the profile's `SingletonLock`, then confirms that the listener's `--user-data-dir` names the same profile. That comparison reads the raw `ps` text, so profile paths containing spaces or non-ASCII characters still match. A copied or stale lock that names another profile's Chrome is refused. Windows Chrome writes no `SingletonLock`, so there the quoted command line alone decides ownership. The check runs again after launching Chrome, because a Chrome that loses `127.0.0.1` to a concurrent wrapper falls back to `[::1]` and would otherwise be mistaken for the winner. Switch accounts by closing the old Chrome window, or give each account its own `GEMINI_CHROME_CDP_PORT`.
+
+`lsof` is looked up on `PATH` and then at `/usr/sbin/lsof` and `/usr/bin/lsof`, because MCP hosts often start servers with a minimal `PATH`. Linux falls back to `ss`; if neither tool exists, the wrapper refuses to attach rather than guess.
 
 Newly added MCP servers are mounted when the agent session starts; an already-running conversation may need a new session before its `browser_*` tools appear.
 Some harnesses preload only a subset of `browser_*` tools. If `browser_type`, `browser_press_key`, or `browser_wait_for` is missing, run tool search once instead of assuming the backend is unavailable.
