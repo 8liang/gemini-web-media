@@ -14,6 +14,7 @@ import {
 import {
   findChromeExecutable,
   isPlaywrightAvailable,
+  isProfileInUse,
   launchPlaywrightContext,
   spawnNativeChromeForLogin,
 } from './chrome-launcher.mjs';
@@ -638,6 +639,25 @@ export async function runGenerate(opts = {}, deps = {}) {
   const diagnosticsDir = getDiagnosticsDir(homeDir);
   const cwd = opts?.cwd ?? process.cwd();
 
+  const profileInUseFn = deps?.isProfileInUse ?? isProfileInUse;
+  try {
+    const profileState = await profileInUseFn(profileDir);
+    if (profileState?.inUse) {
+      return buildGenerateFailure({
+        status: 'error',
+        account,
+        target,
+        prompt,
+        actionRequired:
+          `Chrome profile "${profileDir}" is in use by PID ${profileState.pid}. ` +
+          'Close that Chrome window (for example the chrome-mcp session), or use backend=chrome-mcp instead of playwright.',
+        error: `Chrome profile is already in use by another instance (PID ${profileState.pid}).`,
+      });
+    }
+  } catch {
+    // Preflight is best-effort; let Playwright surface its own launch error if this check fails.
+  }
+
   try {
     return await lockFn(homeDir, account, { command: `generate:${target}` }, async () =>
       withPlaywrightPage(deps, { profileDir, headed: Boolean(opts?.headed) }, async (page) => {
@@ -721,6 +741,10 @@ export async function runGenerate(opts = {}, deps = {}) {
                 error: toolRes?.error ?? `Creation tool "${target}" is unavailable.`,
               });
             }
+
+            // The chip can render before Gemini's request state includes the tool. Give Angular a
+            // short beat so the first turn is not submitted against a text-only tool set.
+            await delay(500);
 
             log('Submitting prompt verbatim...');
             await submitPromptFn(page, prompt);
@@ -835,12 +859,25 @@ export async function runGenerate(opts = {}, deps = {}) {
       }),
     );
   } catch (err) {
+    const message = err?.message ?? String(err);
+    if (/ProcessSingleton|SingletonLock|profile is already in use/i.test(message)) {
+      return buildGenerateFailure({
+        status: 'error',
+        account,
+        target,
+        prompt,
+        actionRequired:
+          `Chrome profile "${profileDir}" is in use by another instance. ` +
+          'Close that Chrome window (for example the chrome-mcp session), or use backend=chrome-mcp instead of playwright.',
+        error: 'Chrome profile is already in use by another instance.',
+      });
+    }
     return buildGenerateFailure({
       status: 'error',
       account,
       target,
       prompt,
-      error: err?.message ?? String(err),
+      error: message,
     });
   }
 }

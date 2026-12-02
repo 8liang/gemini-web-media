@@ -396,6 +396,46 @@ test('runGenerate rejects maxAttempts outside 1..5', async () => {
   }
 });
 
+test('runGenerate refuses to launch Playwright when the Chrome profile is already in use', async () => {
+  const home = makeTempDir('gwm-cmd-gen-busy-');
+  try {
+    await upsertAccount(home, 'default', { setActiveIfEmpty: true });
+    const events = [];
+    const { deps } = createFakeBrowserDeps(events, {
+      isProfileInUse: async () => ({ inUse: true, pid: 4242 }),
+    });
+    const res = await runGenerate({ target: 'image', prompt: 'hi', homeDir: home }, deps);
+
+    assert.equal(res.status, 'error');
+    assert.match(res.actionRequired, /in use by PID 4242/);
+    assert.match(res.actionRequired, /backend=chrome-mcp/);
+    assert.equal(events.includes('launchPlaywrightContext'), false);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('runGenerate maps a raw ProcessSingleton launch failure to an actionable profile-in-use error', async () => {
+  const home = makeTempDir('gwm-cmd-gen-singleton-');
+  try {
+    await upsertAccount(home, 'default', { setActiveIfEmpty: true });
+    const { deps } = createFakeBrowserDeps([], {
+      launchPlaywrightContext: async () => {
+        throw new Error(
+          'browserType.launchPersistentContext: Failed to create a ProcessSingleton for your profile directory.',
+        );
+      },
+    });
+    const res = await runGenerate({ target: 'image', prompt: 'hi', homeDir: home }, deps);
+
+    assert.equal(res.status, 'error');
+    assert.match(res.error, /already in use/i);
+    assert.match(res.actionRequired, /backend=chrome-mcp/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('runGenerate handles all halting statuses, captureDiagnostics, and lock conflicts', async () => {
   const home = makeTempDir('gwm-cmd-gen-err-');
   try {

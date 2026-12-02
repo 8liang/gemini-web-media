@@ -27,7 +27,8 @@ export function resolveChromeMcpConfig(env = process.env) {
   const rawActionTimeout = Number(env?.GEMINI_MCP_ACTION_TIMEOUT_MS || 15000);
   const actionTimeoutMs =
     Number.isInteger(rawActionTimeout) && rawActionTimeout >= 1000 ? rawActionTimeout : 15000;
-  return { account, profileDir, port, mcpCommand, mcpCli, actionTimeoutMs };
+  const closeOnExit = String(env?.GEMINI_CHROME_CLOSE_ON_EXIT || '').trim() === '1';
+  return { account, profileDir, port, mcpCommand, mcpCli, actionTimeoutMs, closeOnExit };
 }
 
 export function buildChromeArgs(config, url = GEMINI_URL) {
@@ -110,7 +111,9 @@ async function main() {
     : spawn(config.mcpCommand, mcpArgs, { stdio: 'inherit' });
 
   const cleanup = async () => {
-    if (chrome) await closeBrowser(config.port);
+    // Keep the browser alive by default: MCP clients reconnect and restart servers between turns,
+    // and closing Chrome here can abort a generation that is still running in another turn.
+    if (chrome && config.closeOnExit) await closeBrowser(config.port);
   };
 
   mcp.on('exit', async (code) => {

@@ -35,6 +35,7 @@ node scripts/gemini-web-media.mjs generate \
 3. Upon window exit, `auth login` launches Playwright headless with `channel: 'chrome'` and `ignoreDefaultArgs: ['--use-mock-keychain']` so macOS Keychain cookies persist and match stock Chrome, verifies `inspectAuthState`, and updates `config.json`.
 4. To switch accounts, run `node scripts/gemini-web-media.mjs auth use <account>` or pass `--account <name>` directly to `generate`.
 5. Transient Gemini errors (`Something went wrong`, capability refusals) are retried once by default in a fresh chat; set `--max-attempts 1` to disable or up to `5`. Policy/quota/timeout failures are never retried.
+6. Playwright cannot share a Chrome profile with another running browser. If `~/.gemini-web-media/profiles/<account>/SingletonLock` points at a live PID (for example an open `chrome-mcp` session), the CLI fails immediately with `error` and an `actionRequired` explaining that the profile is in use. Close that Chrome window, or use `backend=chrome-mcp`; do not delete `SingletonLock` or kill a browser that may still be generating.
 
 ## State Directory Layout (`${GEMINI_WEB_MEDIA_HOME:-~/.gemini-web-media}`)
 

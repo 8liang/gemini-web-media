@@ -20,6 +20,7 @@ test('chrome-mcp-server: resolveChromeMcpConfig derives the account profile and 
   assert.equal(config.mcpCommand, '/opt/bin/playwright-mcp');
   assert.equal(config.mcpCli, '');
   assert.equal(config.actionTimeoutMs, 15000);
+  assert.equal(config.closeOnExit, false);
 
   const cliConfig = resolveChromeMcpConfig({
     HOME: '/Users/example',
@@ -30,8 +31,10 @@ test('chrome-mcp-server: resolveChromeMcpConfig derives the account profile and 
   const timeoutConfig = resolveChromeMcpConfig({
     HOME: '/Users/example',
     GEMINI_MCP_ACTION_TIMEOUT_MS: '20000',
+    GEMINI_CHROME_CLOSE_ON_EXIT: '1',
   });
   assert.equal(timeoutConfig.actionTimeoutMs, 20000);
+  assert.equal(timeoutConfig.closeOnExit, true);
 
   const fallback = resolveChromeMcpConfig({
     HOME: '/Users/example',

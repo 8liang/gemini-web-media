@@ -105,6 +105,9 @@ Environment variables:
 ## Known Limitations
 
 - Gemini video generation is intermittent; a failed turn can surface as `Something went wrong` or as an abandoned chat that returns to `/app`.
+- Generated images are lazy-loaded: the caption can finish before the bitmap. The CLI scrolls the turn into view and re-checks before reporting a text-only reply.
+- Gemini can temporarily report that image/video/music generation is unavailable even when the tool chip is active; these replies are classified as transient errors and retried once instead of being reported as text-only.
+- Playwright refuses to launch if another Chrome (for example an open `chrome-mcp` session) is using the same profile, and returns an actionable `error` instead of a raw `ProcessSingleton` failure.
 - T3 preview downloads land in `~/.t3/userdata/server-browser/downloads/<hash>/` with UUID names; rename using `preview_status.downloads[].fileName`.
 - Chrome MCP over CDP downloads through Chrome's own download directory (`~/Downloads` by default) and does not emit MCP download events.
 - A signed-in account may lack a creation tool entirely (e.g. a lock icon on `制作视频` that opens an upgrade paywall on free accounts); the CLI reports `tool_unavailable` instead of falling back to plain chat.

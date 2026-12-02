@@ -6,6 +6,47 @@ import { CHROME_CANDIDATE_PATHS, GEMINI_URL } from './constants.mjs';
 const DEFAULT_LOGIN_TIMEOUT_MS = 600_000;
 
 /**
+ * Parse the Chrome `SingletonLock` target (`<hostname>-<pid>`) into its PID.
+ */
+export function parseSingletonLockPid(target) {
+  if (typeof target !== 'string') {
+    return null;
+  }
+  const match = target.trim().match(/-(\d+)$/);
+  if (!match) {
+    return null;
+  }
+  const pid = Number(match[1]);
+  return Number.isInteger(pid) && pid > 0 ? pid : null;
+}
+
+/**
+ * Detect whether a Chrome instance is already using `profileDir`.
+ * Chrome writes a `SingletonLock` symlink (`<hostname>-<pid>`); a live PID means the profile is busy.
+ */
+export async function isProfileInUse(profileDir, deps = {}) {
+  const readlink = deps.readlink ?? ((target) => fs.promises.readlink(target));
+  const kill = deps.kill ?? ((pid, signal) => process.kill(pid, signal));
+  let target;
+  try {
+    target = await readlink(path.join(profileDir, 'SingletonLock'));
+  } catch {
+    return { inUse: false, pid: null };
+  }
+
+  const pid = parseSingletonLockPid(target);
+  if (!pid) {
+    return { inUse: false, pid: null };
+  }
+  try {
+    kill(pid, 0);
+    return { inUse: true, pid };
+  } catch (err) {
+    return err?.code === 'EPERM' ? { inUse: true, pid } : { inUse: false, pid: null };
+  }
+}
+
+/**
  * Locate the native Google Chrome executable, honoring `GEMINI_CHROME_PATH` or OS candidate paths.
  */
 export function findChromeExecutable(env = process.env, deps = {}) {

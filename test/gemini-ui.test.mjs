@@ -7,6 +7,8 @@ import path from 'node:path';
 import {
   findChromeExecutable,
   isPlaywrightAvailable,
+  isProfileInUse,
+  parseSingletonLockPid,
   spawnNativeChromeForLogin,
   launchPlaywrightContext,
 } from '../scripts/lib/chrome-launcher.mjs';
@@ -95,6 +97,11 @@ function makeLocator(getElements) {
         const el = resolveList()[0];
         if (!el) throw new Error('Element not found for hover');
         await el.onHover?.();
+      },
+      async scrollIntoViewIfNeeded() {
+        const el = resolveList()[0];
+        if (!el) throw new Error('Element not found for scrollIntoViewIfNeeded');
+        await el.onScrollIntoView?.();
       },
       async fill(value) {
         const el = resolveList()[0];
@@ -398,6 +405,37 @@ test('chrome-launcher: findChromeExecutable respects GEMINI_CHROME_PATH override
   );
 });
 
+test('chrome-launcher: isProfileInUse detects a live SingletonLock owner and ignores stale or missing locks', async () => {
+  assert.equal(parseSingletonLockPid('MacBook-Pro-12345'), 12345);
+  assert.equal(parseSingletonLockPid('MacBook-Pro-abc'), null);
+  assert.equal(parseSingletonLockPid(null), null);
+
+  const live = await isProfileInUse('/tmp/profile', {
+    readlink: async () => 'MacBook-Pro-4242',
+    kill: () => {},
+  });
+  assert.deepEqual(live, { inUse: true, pid: 4242 });
+
+  const stale = await isProfileInUse('/tmp/profile', {
+    readlink: async () => 'MacBook-Pro-4242',
+    kill: () => {
+      const err = new Error('no such process');
+      err.code = 'ESRCH';
+      throw err;
+    },
+  });
+  assert.deepEqual(stale, { inUse: false, pid: null });
+
+  const missing = await isProfileInUse('/tmp/profile', {
+    readlink: async () => {
+      const err = new Error('missing');
+      err.code = 'ENOENT';
+      throw err;
+    },
+  });
+  assert.deepEqual(missing, { inUse: false, pid: null });
+});
+
 test('chrome-launcher: isPlaywrightAvailable detects playwright chromium launcher', async () => {
   assert.equal(
     await isPlaywrightAvailable({
@@ -663,6 +701,38 @@ test('pure classifiers: classifyPageState, classifyResponseOutcome, parseAccount
     }),
     'transient_error',
   );
+  assert.equal(
+    classifyResponseOutcome({
+      hasMedia: false,
+      hasDownloadButton: false,
+      isGenerating: false,
+      isComplete: true,
+      replyText:
+        'Because no image generation or retrieval tools are available in this turn, I cannot directly generate or display an image.',
+    }),
+    'transient_error',
+  );
+  assert.equal(
+    classifyResponseOutcome({
+      hasMedia: false,
+      hasDownloadButton: false,
+      isGenerating: false,
+      isComplete: true,
+      replyText:
+        "I don't have an image generation tool active right now, so I can't generate the picture directly here.",
+    }),
+    'transient_error',
+  );
+  assert.equal(
+    classifyResponseOutcome({
+      hasMedia: false,
+      hasDownloadButton: false,
+      isGenerating: false,
+      isComplete: true,
+      replyText: 'Because direct image generation is unavailable right now, here are two image prompts.',
+    }),
+    'transient_error',
+  );
 
   assert.equal(parseAccountHint('Google Account: Alice (alice@example.com)'), 'alice@example.com');
   assert.equal(parseAccountHint('Google 账号：Alice (alice@example.com)'), 'alice@example.com');
@@ -899,7 +969,12 @@ test('gemini-ui: waitForGenerationResult handles ready, text_only, quota_exceede
     url: 'https://gemini.google.com/app/chat-text',
     elements: [{ tag: 'model-response', text: 'Sorry, here is a story instead.', children: [{ tag: 'message-actions' }] }],
   });
-  const textOnlyRes = await waitForGenerationResult(textOnlyPage, { target: 'image', timeoutMs: 200, pollMs: 10 });
+  const textOnlyRes = await waitForGenerationResult(textOnlyPage, {
+    target: 'image',
+    timeoutMs: 200,
+    pollMs: 10,
+    textOnlyGraceMs: 0,
+  });
   assert.equal(textOnlyRes.status, 'error');
   assert.equal(textOnlyRes.chatUrl, 'https://gemini.google.com/app/chat-text');
 
@@ -962,6 +1037,34 @@ test('gemini-ui: waitForGenerationResult fails fast when the error turn is compl
   assert.equal(res.status, 'error');
   assert.match(res.replyText, /Something went wrong/);
   assert.equal(res.chatUrl, 'https://gemini.google.com/app/chat-error-lingering-stop');
+});
+
+test('gemini-ui: waitForGenerationResult reveals a lazily loaded image whose caption completed first', async () => {
+  const image = { tag: 'img', alt: '，AI 生成', visible: false };
+  const download = { role: 'button', name: '下载完整尺寸的图片', visible: false };
+  const turn = {
+    tag: 'model-response',
+    text: 'Gemini 说\n这是一幅展现名将征战的画面。希望这幅图符合您的期待。',
+    children: [image, download, { tag: 'message-actions' }],
+    onScrollIntoView() {
+      image.visible = true;
+      download.visible = true;
+    },
+  };
+  const page = createFakePage({
+    url: 'https://gemini.google.com/app/chat-lazy-image',
+    elements: [turn],
+  });
+
+  const res = await waitForGenerationResult(page, {
+    target: 'image',
+    timeoutMs: 2000,
+    pollMs: 10,
+    textOnlyGraceMs: 0,
+  });
+  assert.equal(res.status, 'ready');
+  assert.match(res.replyText, /希望这幅图符合您的期待/);
+  assert.equal(res.chatUrl, 'https://gemini.google.com/app/chat-lazy-image');
 });
 
 test('gemini-ui: waitForGenerationResult timeout preserves the conversation URL while still generating', async () => {
@@ -1328,6 +1431,7 @@ test('gemini-ui: decorative avatar img or generic Play button in text-only model
     target: 'image',
     timeoutMs: 300,
     pollMs: 10,
+    textOnlyGraceMs: 0,
   });
   assert.equal(avatarRes.status, 'error');
   assert.equal(avatarRes.chatUrl, 'https://gemini.google.com/app/chat-avatar-text');
@@ -1356,6 +1460,7 @@ test('gemini-ui: decorative avatar img or generic Play button in text-only model
     target: 'music',
     timeoutMs: 300,
     pollMs: 10,
+    textOnlyGraceMs: 0,
   });
   assert.equal(playRes.status, 'error');
   assert.equal(playRes.chatUrl, 'https://gemini.google.com/app/chat-play-text');

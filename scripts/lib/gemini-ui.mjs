@@ -1017,6 +1017,16 @@ async function detectGeneratedMedia(page, target, latestTurn, hasDownloadButton 
         : MUSIC_MEDIA_SELECTOR;
   }
 
+  // Generated media can be lazy-loaded: the <img> exists but has zero height until its turn is scrolled
+  // into view. When the native download button is present, treat a matching media node as present even
+  // if Playwright currently reports it as not visible.
+  if (latestTurn && hasDownloadButton) {
+    const presentCount = await safeCount(scope.locator(selector));
+    if (presentCount > 0) {
+      return true;
+    }
+  }
+
   const matches = await collectVisibleMatches(scope.locator(selector));
   return matches.length > 0;
 }
@@ -1037,9 +1047,23 @@ async function observeGenerationState(page, target) {
     (await collectVisibleMatches(latestTurn.locator(TURN_COMPLETE_SELECTOR))).length > 0;
   // A finished error turn can leave the composer's Stop button visible; completion wins.
   const isGenerating = Boolean(stopMatch) && !isComplete;
-  const downloadButtons = await findDownloadButtons(page);
-  const hasDownloadButton = downloadButtons.length > 0;
-  const hasMedia = await detectGeneratedMedia(page, target, latestTurn, hasDownloadButton);
+  let downloadButtons = await findDownloadButtons(page);
+  let hasDownloadButton = downloadButtons.length > 0;
+  let hasMedia = await detectGeneratedMedia(page, target, latestTurn, hasDownloadButton);
+
+  // A completed turn can render its caption before the lazily loaded image. Scroll the turn into view
+  // once so the browser loads the blob image and reveals its native download button.
+  if (isComplete && !hasMedia && latestTurn && typeof latestTurn.scrollIntoViewIfNeeded === 'function') {
+    try {
+      await latestTurn.scrollIntoViewIfNeeded({ timeout: 2000 });
+      await delay(120);
+    } catch {
+      // Best-effort only; the count-based media check below still applies.
+    }
+    downloadButtons = await findDownloadButtons(page);
+    hasDownloadButton = downloadButtons.length > 0;
+    hasMedia = await detectGeneratedMedia(page, target, latestTurn, hasDownloadButton);
+  }
   const composer = await findComposer(page);
   const composerText = composer ? (await readText(composer)).trim() : '';
 
@@ -1065,7 +1089,7 @@ export async function waitForGenerationResult(page, opts) {
     target,
     timeoutMs = DEFAULT_GENERATION_TIMEOUT_MS,
     pollMs = DEFAULT_POLL_MS,
-    textOnlyConfirmPolls = 2,
+    textOnlyGraceMs = 8000,
   } = opts;
   if (!LOCATORS.targetTools[target]) {
     throw new Error(`Invalid target "${target}"`);
@@ -1076,10 +1100,9 @@ export async function waitForGenerationResult(page, opts) {
   if (!Number.isFinite(pollMs) || pollMs <= 0) {
     throw new Error(`Invalid pollMs: ${pollMs}`);
   }
-  const confirmPolls = Math.max(
-    1,
-    Math.floor(resolvePositiveMs(textOnlyConfirmPolls, 2, 'textOnlyConfirmPolls')),
-  );
+  const textOnlyGrace = Number.isFinite(Number(textOnlyGraceMs))
+    ? Math.max(0, Number(textOnlyGraceMs))
+    : 8000;
 
   const deadline = Date.now() + timeoutMs;
   let lastReplyText = '';
@@ -1087,7 +1110,7 @@ export async function waitForGenerationResult(page, opts) {
   let sawChatUrl = false;
   let leftConversationConfirms = 0;
   let stuckConfirms = 0;
-  let textOnlyConfirms = 0;
+  let textOnlySince = 0;
   const chatUrlRe = /\/app\/[A-Za-z0-9_-]+/i;
   const startedAt = Date.now();
   const fastPollUntil = startedAt + 2000;
@@ -1145,8 +1168,10 @@ export async function waitForGenerationResult(page, opts) {
     }
 
     if (outcome === 'text_only' && obs.isComplete && obs.replyText.length > 0 && !obs.hasMedia) {
-      textOnlyConfirms += 1;
-      if (textOnlyConfirms >= confirmPolls || deadline - Date.now() <= 0) {
+      if (textOnlySince === 0) {
+        textOnlySince = Date.now();
+      }
+      if (Date.now() - textOnlySince >= textOnlyGrace || deadline - Date.now() <= 0) {
         return {
           status: 'error',
           replyText: obs.replyText,
@@ -1155,7 +1180,7 @@ export async function waitForGenerationResult(page, opts) {
         };
       }
     } else {
-      textOnlyConfirms = 0;
+      textOnlySince = 0;
     }
 
     // Gemini sometimes abandons a failed turn by returning to the tool landing page (/app).

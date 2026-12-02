@@ -20,10 +20,12 @@ It launches **stock Google Chrome** with the signed-in profile and `--remote-deb
 - `GEMINI_CHROME_CDP_PORT` (default `9333`).
 - `GEMINI_PLAYWRIGHT_MCP_CLI` — absolute path to `@playwright/mcp/cli.js` when `playwright-mcp` is not on the agent's `PATH`.
 - `GEMINI_MCP_ACTION_TIMEOUT_MS` (default `15000`). Gemini's animated composer controls can exceed Playwright MCP's default 5s actionability window, producing `Timeout ... waiting for element to be visible, enabled and stable`; the wrapper passes this as `--timeout-action`.
+- `GEMINI_CHROME_CLOSE_ON_EXIT=1` closes Chrome when the MCP server exits. Default is to **keep Chrome alive**: MCP clients reconnect and restart servers between turns, and closing mid-generation aborts the turn.
 
 **Critical:** never start `@playwright/mcp --user-data-dir <signed-in profile>` directly. Playwright's default mock keychain cannot decrypt the profile's cookies and a real run cleared the whole cookie DB (signing the account out). Always attach over CDP to a normally launched Chrome, as the wrapper does.
 
 Newly added MCP servers are mounted when the agent session starts; an already-running conversation may need a new session before its `browser_*` tools appear.
+Some harnesses preload only a subset of `browser_*` tools. If `browser_type`, `browser_press_key`, or `browser_wait_for` is missing, run tool search once instead of assuming the backend is unavailable.
 
 ## Tool Mapping (`chrome-devtools-mcp` vs `@playwright/mcp`)
 
