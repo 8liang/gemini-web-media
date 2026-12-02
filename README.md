@@ -117,6 +117,53 @@ The repository root is the skill directory (`SKILL.md` + `references/`). Symlink
 ln -s "$PWD" ~/.agents/skills/gemini-web-media
 ```
 
+## Using From a Harness Agent
+
+1. **Mount the skill once** (symlink keeps it in sync with this repo):
+
+   ```bash
+   ln -sfn /Users/fuliang/Workspace/gemini-web-media ~/.agents/skills/gemini-web-media
+   ln -sfn /Users/fuliang/Workspace/gemini-web-media ~/.claude/skills/gemini-web-media
+   ```
+
+   Codex reads `~/.agents/skills` in this setup. Only add `~/.codex/skills/gemini-web-media` if your Codex build does not.
+
+2. **Start a new agent session** after mounting; skills are discovered at session start.
+
+3. **Ask in natural language.** The `description` field is the trigger:
+
+   - `用 gemini-web-media 生成一张图片：a minimal watercolor cat`
+   - `Generate a 10-second video of a paper boat and save it to /tmp/assets`
+   - `帮我用 Gemini 做一段 60 秒的轻松钢琴音乐`
+
+4. **The agent runs the CLI from the repo root.** If its working directory is another project, it must `cd` first:
+
+   ```bash
+   cd /Users/fuliang/Workspace/gemini-web-media && \
+     node scripts/gemini-web-media.mjs generate --target image --prompt "a cat" --output-dir /tmp/assets
+   ```
+
+5. **First run may hand login back to you.** `status: "auth_required"` means the agent must stop and ask you to run `auth login`; it must not guess credentials or switch accounts.
+
+6. **Backends follow `auto` routing.** `playwright` needs a saved account, `t3-preview` needs `preview_*` tools, `chrome-mcp` needs this repo's `chrome-mcp-server.mjs` mounted as an MCP server.
+
+### Minimal Upstream Prompt
+
+Give the agent the target, the verbatim prompt, and an absolute output directory:
+
+```text
+Use the gemini-web-media skill.
+target: image
+prompt: "a 16:9 hero illustration of a paper boat on a calm pond"
+outputDir: /Users/you/project/assets/generated
+backend: auto
+
+Return the JSON result, and list every file path with sizeBytes.
+Do not rewrite the prompt.
+```
+
+The agent should return the contract JSON (`status`, `chatUrl`, `files[]`) and never report `ok` without a non-empty downloaded file.
+
 ## Tests
 
 ```bash
