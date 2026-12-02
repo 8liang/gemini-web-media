@@ -996,6 +996,21 @@ test('gemini-ui: waitForGenerationResult fails fast when Gemini abandons the con
   assert.ok(elapsed < 2000, `expected fast failure, took ${elapsed}ms`);
 });
 
+test('gemini-ui: waitForGenerationResult fails fast when the prompt stays in the composer and no chat URL was ever seen', async () => {
+  const page = createFakePage({
+    url: GEMINI_URL,
+    elements: [{ role: 'textbox', name: '问问 Gemini', text: 'a paper boat' }],
+  });
+  const started = Date.now();
+  const res = await waitForGenerationResult(page, { target: 'video', timeoutMs: 60_000, pollMs: 200 });
+  const elapsed = Date.now() - started;
+
+  assert.equal(res.status, 'error');
+  assert.equal(res.retryable, true);
+  assert.match(res.error, /still in the composer/i);
+  assert.ok(elapsed < 15_000, `expected ~10s failure, took ${elapsed}ms`);
+});
+
 test('gemini-ui: downloadGeneratedMedia uses waitForEvent(download), suffixes multi-output, and rejects 0-byte files', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gwm-ui-dl-'));
   try {

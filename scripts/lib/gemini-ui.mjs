@@ -1040,6 +1040,8 @@ async function observeGenerationState(page, target) {
   const downloadButtons = await findDownloadButtons(page);
   const hasDownloadButton = downloadButtons.length > 0;
   const hasMedia = await detectGeneratedMedia(page, target, latestTurn, hasDownloadButton);
+  const composer = await findComposer(page);
+  const composerText = composer ? (await readText(composer)).trim() : '';
 
   return {
     isGenerating,
@@ -1047,6 +1049,7 @@ async function observeGenerationState(page, target) {
     replyText,
     hasMedia,
     hasDownloadButton,
+    composerHasText: composerText.length > 0,
   };
 }
 
@@ -1083,8 +1086,11 @@ export async function waitForGenerationResult(page, opts) {
   let lastChatUrl = '';
   let sawChatUrl = false;
   let leftConversationConfirms = 0;
+  let stuckConfirms = 0;
   let textOnlyConfirms = 0;
   const chatUrlRe = /\/app\/[A-Za-z0-9_-]+/i;
+  const startedAt = Date.now();
+  const fastPollUntil = startedAt + 2000;
 
   while (true) {
     const obs = await observeGenerationState(page, target);
@@ -1168,6 +1174,31 @@ export async function waitForGenerationResult(page, opts) {
       leftConversationConfirms = 0;
     }
 
+    // Gemini can fail and return to /app so fast that no poll sees the chat URL.
+    // A prompt left in the composer with no turn at all means the generation never started.
+    const elapsedMs = Date.now() - startedAt;
+    if (
+      !sawChatUrl &&
+      !obs.isGenerating &&
+      !obs.hasMedia &&
+      obs.replyText.length === 0 &&
+      obs.composerHasText &&
+      elapsedMs > 5_000
+    ) {
+      stuckConfirms += 1;
+      if (stuckConfirms >= 2) {
+        return {
+          status: 'error',
+          replyText: '',
+          chatUrl,
+          retryable: true,
+          error: 'Gemini did not start the generation; the prompt is still in the composer.',
+        };
+      }
+    } else if (!onConversationPage) {
+      stuckConfirms = 0;
+    }
+
     const remainingMs = deadline - Date.now();
     if (remainingMs <= 0) {
       return {
@@ -1178,7 +1209,9 @@ export async function waitForGenerationResult(page, opts) {
       };
     }
 
-    await delay(Math.min(pollMs, remainingMs));
+    // Poll quickly right after submission to catch short-lived /app/<chatId> URLs.
+    const fastPollMs = Date.now() < fastPollUntil ? Math.min(pollMs, 100) : pollMs;
+    await delay(Math.min(fastPollMs, remainingMs));
   }
 }
 
