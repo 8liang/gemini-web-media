@@ -16,8 +16,16 @@ import {
   isPlaywrightAvailable,
   isProfileInUse,
   launchPlaywrightContext,
+  readProcessCommandLine,
   spawnNativeChromeForLogin,
 } from './chrome-launcher.mjs';
+import {
+  createCdpDownloadSession,
+  resolveCdpAttachTarget,
+  withAttachedPage,
+  withCdpBrowser,
+} from './cdp-session.mjs';
+import { verifyCdpProfile } from './cdp-endpoint.mjs';
 import {
   collectDownloadedFiles,
   resolveDownloadDir,
@@ -48,6 +56,8 @@ import {
 
 const DEFAULT_LOGIN_TIMEOUT_SEC = 600;
 const DEFAULT_COLLECT_TIMEOUT_SEC = 60;
+const DEFAULT_CHAT_URL_GRACE_MS = 3000;
+const CHAT_PATH_RE = /^\/(?:u\/(\d+)\/)?app\/([A-Za-z0-9_-]+)\/?$/;
 const PROFILE_IN_USE_RE = /ProcessSingleton|SingletonLock|profile is already in use/i;
 
 function defaultLog(message) {
@@ -917,6 +927,442 @@ export async function runGenerate(opts = {}, deps = {}) {
       prompt,
       error: message,
     });
+  }
+}
+
+function buildRecoverFailure(fields) {
+  return buildResult({
+    status: 'error',
+    backend: 'playwright',
+    account: null,
+    target: null,
+    prompt: '',
+    chatUrl: null,
+    files: [],
+    replyText: '',
+    actionRequired: null,
+    error: null,
+    ...fields,
+  });
+}
+
+/**
+ * Validate a Gemini chat URL, returning the requested URL and its conversation id.
+ * Only `https://gemini.google.com/app/<id>` and `/u/<n>/app/<id>` are accepted; a bare `/app` is not a chat.
+ */
+export function parseChatUrl(raw) {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (value.length === 0) {
+    throw new Error('Missing chat URL: provide --chat-url <https://gemini.google.com/app/...>');
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`Invalid chat URL "${value}"; expected https://gemini.google.com/app/<id>`);
+  }
+
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`Invalid chat URL "${value}"; expected an https URL`);
+  }
+  if (parsed.hostname.toLowerCase() !== 'gemini.google.com') {
+    throw new Error(`Invalid chat URL "${value}"; expected host gemini.google.com`);
+  }
+  if (parsed.port !== '') {
+    throw new Error(`Invalid chat URL "${value}"; expected the default https port`);
+  }
+
+  const match = parsed.pathname.match(CHAT_PATH_RE);
+  if (!match) {
+    throw new Error(
+      `Invalid chat URL "${value}"; expected a path of /app/<id> or /u/<n>/app/<id>`,
+    );
+  }
+
+  return { chatUrl: value, chatId: match[2] };
+}
+
+function chatIdFromUrl(url) {
+  try {
+    const match = new URL(String(url ?? '')).pathname.match(CHAT_PATH_RE);
+    return match ? match[2] : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Allow a few seconds for Gemini to settle on the requested chat (for example a `/u/<n>/app/<id>`
+ * redirect) before concluding that the chat does not belong to this account.
+ */
+async function waitForRequestedChat(page, chatId, graceMs, pollMs) {
+  const deadline = Date.now() + graceMs;
+  while (true) {
+    const url = safePageUrl(page) ?? '';
+    if (chatIdFromUrl(url) === chatId) {
+      return { ok: true, url };
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      return { ok: false, url };
+    }
+    await delay(Math.min(pollMs, remaining));
+  }
+}
+
+function describeAttachFailure(attach, profileDir) {
+  const pid = attach?.ownerPid;
+  const who = pid ? `Chrome (PID ${pid})` : 'The Chrome that owns the profile';
+  if (attach?.reason === 'verification-failed') {
+    const portPart = attach?.port ? `CDP port ${attach.port}` : 'its CDP endpoint';
+    return {
+      actionRequired:
+        `${who} owns profile "${profileDir}", but ownership of ${portPart} could not be verified. ` +
+        'Close that Chrome window and retry recover.',
+      error:
+        attach?.error ??
+        `Could not verify that the Chrome owning profile "${profileDir}" is this account's Chrome.`,
+    };
+  }
+  const reasonText =
+    attach?.reason === 'no-debugging-port'
+      ? 'was not started with a usable --remote-debugging-port'
+      : 'could not be inspected for a usable --remote-debugging-port';
+  return {
+    actionRequired:
+      `${who} owns profile "${profileDir}" but ${reasonText}. ` +
+      'Close that Chrome window and retry recover, or restart Chrome with --remote-debugging-port.',
+    error: attach?.error ?? `${who} cannot be attached over CDP.`,
+  };
+}
+
+/**
+ * Download already-generated media from an existing Gemini chat without submitting any prompt.
+ *
+ * When the profile is free this launches Playwright as `generate` does. When a Chrome already owns
+ * the profile it attaches over a CDP endpoint that is verified to belong to the same profile, opens
+ * its own tab, and downloads through that Chrome without touching any existing tab or the browser.
+ */
+export async function runRecover(opts = {}, deps = {}) {
+  const env = getEnv(opts, deps);
+  const homeDir = getHomeDir(opts, deps);
+  const log = deps?.log ?? defaultLog;
+
+  const target = opts?.target;
+  if (!VALID_TARGETS.includes(target)) {
+    return buildRecoverFailure({
+      status: 'error',
+      account: opts?.account ?? null,
+      target: target ?? null,
+      error: `Invalid target "${target}"; expected one of: ${VALID_TARGETS.join(', ')}`,
+    });
+  }
+
+  let chatUrl = null;
+  let chatId = null;
+  try {
+    ({ chatUrl, chatId } = parseChatUrl(opts?.chatUrl ?? opts?.['chat-url']));
+  } catch (err) {
+    return buildRecoverFailure({
+      status: 'error',
+      account: opts?.account ?? null,
+      target,
+      error: err.message,
+    });
+  }
+
+  const outputDir = opts?.outputDir ?? opts?.['output-dir'];
+  const output = opts?.output;
+  if (outputDir !== undefined && output !== undefined) {
+    return buildRecoverFailure({
+      status: 'error',
+      account: opts?.account ?? null,
+      target,
+      chatUrl,
+      error: 'Options --output-dir and --output are mutually exclusive',
+    });
+  }
+
+  let account;
+  try {
+    account = await resolveAccountFromConfig(opts, homeDir, deps, 'default');
+  } catch (err) {
+    return buildRecoverFailure({
+      status: 'error',
+      account: opts?.account ?? null,
+      target,
+      chatUrl,
+      error: err.message,
+    });
+  }
+
+  let timeoutMs;
+  try {
+    timeoutMs = resolveTimeoutMs(opts, DEFAULT_TIMEOUTS_SEC[target]);
+  } catch (err) {
+    return buildRecoverFailure({ status: 'error', account, target, chatUrl, error: err.message });
+  }
+
+  const checkPw = !deps?.launchPlaywrightContext || Boolean(deps?.isPlaywrightAvailable);
+  if (checkPw) {
+    const playwrightReady = await (deps?.isPlaywrightAvailable ?? isPlaywrightAvailable)();
+    if (!playwrightReady) {
+      return buildRecoverFailure({
+        status: 'error',
+        account,
+        target,
+        chatUrl,
+        actionRequired: 'Install dependencies with npm install in the skill directory.',
+        error: 'Playwright Chromium launcher is not available.',
+      });
+    }
+  }
+
+  const lockFn = deps?.withAccountLock ?? withAccountLock;
+  const inspectFn = deps?.inspectAuthState ?? inspectAuthState;
+  const waitGenFn = deps?.waitForGenerationResult ?? waitForGenerationResult;
+  const downloadFn = deps?.downloadGeneratedMedia ?? downloadGeneratedMedia;
+  const profileInUseFn = deps?.isProfileInUse ?? isProfileInUse;
+  const resolveAttachFn = deps?.resolveCdpAttachTarget ?? resolveCdpAttachTarget;
+  const withCdpBrowserFn = deps?.withCdpBrowser ?? withCdpBrowser;
+  const withAttachedPageFn = deps?.withAttachedPage ?? withAttachedPage;
+  const createCdpSessionFn = deps?.createCdpDownloadSession ?? createCdpDownloadSession;
+
+  const profileDir = getProfileDir(homeDir, account);
+  const diagnosticsDir = getDiagnosticsDir(homeDir);
+  const cwd = opts?.cwd ?? process.cwd();
+  const chatGraceMs =
+    Number.isFinite(Number(opts?.chatUrlGraceMs)) && Number(opts.chatUrlGraceMs) >= 0
+      ? Number(opts.chatUrlGraceMs)
+      : DEFAULT_CHAT_URL_GRACE_MS;
+  const chatPollMs =
+    Number.isFinite(Number(opts?.pollMs)) && Number(opts.pollMs) > 0 ? Number(opts.pollMs) : 250;
+
+  const recoverFromPage = async (page, backend, startDownload) => {
+    try {
+      log(`Opening existing chat ${chatUrl} for account "${account}"...`);
+      await page.goto(chatUrl, { waitUntil: 'domcontentloaded' });
+
+      const auth = await inspectFn(page);
+
+      if (auth?.state === 'challenge_required') {
+        return buildRecoverFailure({
+          status: 'challenge_required',
+          backend,
+          account,
+          target,
+          chatUrl,
+          actionRequired: `Verification challenge detected for account "${account}". Run auth login --account ${account} to complete verification in Chrome.`,
+          error: 'Verification challenge required.',
+        });
+      }
+
+      if (auth?.state !== 'ready') {
+        return buildRecoverFailure({
+          status: 'auth_required',
+          backend,
+          account,
+          target,
+          chatUrl,
+          actionRequired: `Account "${account}" is not signed in. Run auth login --account ${account}.`,
+          error: 'Authentication required.',
+        });
+      }
+
+      const chatRes = await waitForRequestedChat(page, chatId, chatGraceMs, chatPollMs);
+      if (!chatRes.ok) {
+        return buildRecoverFailure({
+          status: 'error',
+          backend,
+          account,
+          target,
+          chatUrl,
+          actionRequired:
+            `Gemini did not open chat "${chatId}" for account "${account}". ` +
+            'Check that --chat-url belongs to this account, or pass --account <name>.',
+          error:
+            `Chat "${chatId}" was not found for account "${account}"` +
+            ` (current URL: ${chatRes.url || 'unknown'}).`,
+        });
+      }
+
+      log(`Waiting for existing ${target} media in chat ${chatId}...`);
+      const genRes = await waitGenFn(page, { target, timeoutMs, pollMs: opts?.pollMs });
+
+      if (genRes?.status === 'quota_exceeded') {
+        return buildRecoverFailure({
+          status: 'quota_exceeded',
+          backend,
+          account,
+          target,
+          chatUrl,
+          replyText: genRes.replyText ?? '',
+          actionRequired: 'Account quota exceeded. Switch accounts with auth use or retry later.',
+          error: genRes.error ?? 'Quota exceeded.',
+        });
+      }
+
+      if (genRes?.status === 'policy_refused') {
+        return buildRecoverFailure({
+          status: 'policy_refused',
+          backend,
+          account,
+          target,
+          chatUrl,
+          replyText: genRes.replyText ?? '',
+          actionRequired: 'Gemini refused the prompt due to safety or content policy.',
+          error: genRes.error ?? 'Generation refused by safety/content policy.',
+        });
+      }
+
+      if (genRes?.status === 'timeout') {
+        await captureDiagnosticsSafely(deps, page, diagnosticsDir, `recover-${target}-timeout`);
+        return buildRecoverFailure({
+          status: 'timeout',
+          backend,
+          account,
+          target,
+          chatUrl,
+          replyText: genRes.replyText ?? '',
+          actionRequired: 'Generation timed out. Check chatUrl in browser to see if generation finished.',
+          error: genRes.error ?? 'Timed out waiting for generation.',
+        });
+      }
+
+      if (genRes?.status !== 'ready') {
+        return buildRecoverFailure({
+          status: 'error',
+          backend,
+          account,
+          target,
+          chatUrl,
+          replyText: genRes?.replyText ?? '',
+          error: genRes?.error ?? 'No downloadable media was found in this chat.',
+        });
+      }
+
+      log('Downloading media from the existing chat...');
+      const files = await downloadFn(page, {
+        target,
+        outputDir,
+        output,
+        cwd,
+        now: opts?.now,
+        startDownload,
+      });
+
+      return buildResult({
+        status: 'ok',
+        backend,
+        account,
+        target,
+        prompt: '',
+        chatUrl,
+        files,
+        replyText: genRes.replyText ?? '',
+        actionRequired: null,
+        error: null,
+      });
+    } catch (err) {
+      return buildRecoverFailure({
+        status: 'error',
+        backend,
+        account,
+        target,
+        chatUrl,
+        error: err?.message ?? String(err),
+      });
+    }
+  };
+
+  try {
+    return await lockFn(homeDir, account, { command: `recover:${target}` }, async () => {
+      let profileState = { inUse: false, pid: null };
+      try {
+        profileState = await profileInUseFn(profileDir);
+      } catch {
+        // Preflight is best-effort; Playwright will surface its own launch error if this check fails.
+      }
+
+      if (!profileState?.inUse) {
+        const envCheck = await checkPlaywrightAndChrome(env, deps);
+        if (!envCheck.ok) {
+          return buildRecoverFailure({
+            status: 'error',
+            account,
+            target,
+            chatUrl,
+            actionRequired: envCheck.actionRequired,
+            error: envCheck.error,
+          });
+        }
+        return withPlaywrightPage(deps, { profileDir, headed: Boolean(opts?.headed) }, (page) =>
+          recoverFromPage(page, 'playwright', undefined),
+        );
+      }
+
+      const attach = await resolveAttachFn(profileDir, {
+        ownerPid: profileState.pid,
+        readProcessCommandLine: deps?.readProcessCommandLine ?? readProcessCommandLine,
+        verifyCdpProfile: deps?.verifyCdpProfile ?? verifyCdpProfile,
+      });
+
+      if (!attach?.ok) {
+        const failure = describeAttachFailure(
+          { ...attach, ownerPid: attach?.ownerPid ?? profileState.pid },
+          profileDir,
+        );
+        return buildRecoverFailure({
+          status: 'error',
+          backend: 'chrome-mcp',
+          account,
+          target,
+          chatUrl,
+          actionRequired: failure.actionRequired,
+          error: failure.error,
+        });
+      }
+
+      const attachDeps = {};
+      if (typeof deps?.connectOverCDP === 'function') {
+        attachDeps.connectOverCDP = deps.connectOverCDP;
+      }
+      if (deps?.playwrightMod) {
+        attachDeps.playwrightMod = deps.playwrightMod;
+      }
+
+      return withCdpBrowserFn(
+        attach.port,
+        (browser) =>
+          withAttachedPageFn(browser, async (page) => {
+            const session = await createCdpSessionFn(browser, page, { timeoutMs });
+            try {
+              return await recoverFromPage(page, 'chrome-mcp', session.startDownload);
+            } finally {
+              try {
+                await session.close();
+              } catch {
+                // Restore/cleanup failures must never replace the primary result.
+              }
+            }
+          }),
+        attachDeps,
+      );
+    });
+  } catch (err) {
+    const message = err?.message ?? String(err);
+    if (isProfileInUseError(message)) {
+      return buildRecoverFailure({
+        status: 'error',
+        account,
+        target,
+        chatUrl,
+        actionRequired: `Chrome profile "${profileDir}" is in use by another instance. Close that Chrome window and retry recover.`,
+        error: 'Chrome profile is already in use by another instance.',
+      });
+    }
+    return buildRecoverFailure({ status: 'error', account, target, chatUrl, error: message });
   }
 }
 

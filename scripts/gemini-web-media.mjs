@@ -9,6 +9,7 @@ import {
   runDownloadsCollect,
   runDownloadsSnapshot,
   runGenerate,
+  runRecover,
 } from './lib/commands.mjs';
 
 const HELP_TEXT = `gemini-web-media — Gemini Web Media CLI (Playwright backend & download helpers)
@@ -25,6 +26,12 @@ Usage:
     (--prompt <text> | --prompt-file <path> | --prompt -) \\
     [--account <name>] [--output-dir <dir>] [--output <file>] \\
     [--timeout <sec>] [--max-attempts <n>] [--headed] [--backend <auto|playwright>]
+
+  node scripts/gemini-web-media.mjs recover \\
+    --chat-url <https://gemini.google.com/app/<id>> \\
+    --target <image|video|music> \\
+    [--account <name>] [--output-dir <dir> | --output <file>] \\
+    [--timeout <sec>] [--headed]
 
   node scripts/gemini-web-media.mjs downloads snapshot [--download-dir <dir>] [--output <file>]
   node scripts/gemini-web-media.mjs downloads collect \\
@@ -140,6 +147,16 @@ async function main() {
         timeoutSec: flags.timeout,
         headed: Boolean(flags.headed),
         backend: flags.backend,
+      });
+    } else if (command === 'recover') {
+      result = await runRecover({
+        chatUrl: flags['chat-url'],
+        target: flags.target,
+        account: flags.account,
+        outputDir: flags['output-dir'],
+        output: flags.output,
+        timeoutSec: flags.timeout,
+        headed: Boolean(flags.headed),
       });
     } else {
       result = {

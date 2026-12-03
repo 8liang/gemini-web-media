@@ -2471,3 +2471,123 @@ test('gemini-ui: submitVerbatimPrompt clears a late promo dialog and retries Sen
   assert.equal(ctaClicks, 1);
   assert.equal(sendClicks, 2);
 });
+
+test('gemini-ui: downloadGeneratedMedia accepts an injected download strategy and shares click/menu/0-byte logic', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gwm-ui-injected-dl-'));
+  try {
+    let formatClicks = 0;
+    const page = createFakePage({
+      elements: [
+        {
+          tag: 'model-response',
+          children: [
+            {
+              role: 'button',
+              name: '下载音乐作品',
+              onClick() {
+                page.setElements([
+                  {
+                    tag: 'model-response',
+                    children: [
+                      { role: 'button', name: '下载音乐作品' },
+                      {
+                        role: 'menu',
+                        tag: 'div',
+                        children: [
+                          {
+                            role: 'menuitem',
+                            name: 'MP3 音轨',
+                            onClick() {
+                              formatClicks += 1;
+                            },
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ]);
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+    const files = await downloadGeneratedMedia(page, {
+      target: 'music',
+      outputDir: path.join(tmp, 'out'),
+      timeoutMs: 1000,
+      startDownload: async (_page, _button, ctx) => {
+        assert.equal(typeof ctx.clickControl, 'function');
+        await ctx.clickControl(() => false);
+        return {
+          suggestedFilename: 'custom-track.mp3',
+          saveAs: async (dest) => fs.writeFileSync(dest, 'music-bytes'),
+        };
+      },
+    });
+    assert.equal(formatClicks, 1);
+    assert.equal(files.length, 1);
+    assert.equal(files[0].filename, 'custom-track.mp3');
+    assert.equal(fs.readFileSync(files[0].path, 'utf8'), 'music-bytes');
+
+    const zeroPage = createFakePage({
+      elements: [
+        {
+          tag: 'model-response',
+          children: [{ role: 'button', name: 'Download' }],
+        },
+      ],
+    });
+    const zeroDest = path.join(tmp, 'empty.png');
+    await assert.rejects(
+      () =>
+        downloadGeneratedMedia(zeroPage, {
+          target: 'image',
+          outputDir: tmp,
+          timeoutMs: 1000,
+          startDownload: async (_page, _button, ctx) => {
+            await ctx.clickControl(() => true);
+            return {
+              suggestedFilename: 'empty.png',
+              saveAs: async (dest) => fs.writeFileSync(dest, ''),
+            };
+          },
+        }),
+      /empty|0 bytes/i,
+    );
+    assert.equal(fs.existsSync(zeroDest), false);
+
+    // Destination naming stays shared: duplicate suggested names are de-duplicated.
+    const dupPage = createFakePage({
+      elements: [
+        {
+          tag: 'model-response',
+          children: [
+            { role: 'button', name: 'Download full size' },
+            { role: 'button', name: 'Download full size' },
+          ],
+        },
+      ],
+    });
+    const dupDir = path.join(tmp, 'dup');
+    const dupFiles = await downloadGeneratedMedia(dupPage, {
+      target: 'image',
+      outputDir: dupDir,
+      timeoutMs: 1000,
+      startDownload: async (_page, _button, ctx) => {
+        await ctx.clickControl(() => true);
+        return {
+          suggestedFilename: 'Gemini_Image.png',
+          saveAs: async (dest) => fs.writeFileSync(dest, 'img'),
+        };
+      },
+    });
+    assert.deepEqual(
+      dupFiles.map((file) => file.filename),
+      ['Gemini_Image-1.png', 'Gemini_Image-2.png'],
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

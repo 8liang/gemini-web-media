@@ -20,6 +20,7 @@ const VALUE_FLAGS = new Set([
   'mode',
   'min-files',
   'backend',
+  'chat-url',
 ]);
 
 function parseBooleanFlagValue(key, rawVal) {

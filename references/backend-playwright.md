@@ -28,6 +28,22 @@ node scripts/gemini-web-media.mjs generate \
 - `--headed` runs Playwright with a visible Chrome window against the same `profileDir` if headless behavior needs visual inspection.
 - Environment overrides: `GEMINI_WEB_MEDIA_HOME` (state home), `GEMINI_CHROME_PATH` (Chrome binary path).
 
+### Recover an existing chat
+
+```bash
+node scripts/gemini-web-media.mjs recover \
+  --chat-url <https://gemini.google.com/app/<id>> \
+  --target <image|video|music> \
+  [--account <name>] [--output-dir <dir> | --output <file>] \
+  [--timeout <sec>] [--headed]
+```
+
+- Downloads media that already exists in a chat without selecting a tool, typing, or submitting a prompt. It also waits for a generation that is still running in that chat (`--timeout` matches the `generate` defaults).
+- `--chat-url` must be an `https://gemini.google.com/app/<id>` or `/u/<n>/app/<id>` URL for the selected account; a bare `/app` is rejected. If Gemini drops the chat, the result is `status: "error"` suggesting `--account`.
+- When the profile is free, it launches Playwright like `generate` (`backend: "playwright"`). When a Chrome already owns the profile, it attaches over CDP instead (`backend: "chrome-mcp"`), but only after proving that the port belongs to the same profile and account.
+- Attached mode opens its own tab in the running Chrome and closes only that tab. It never navigates, closes, or otherwise touches existing tabs, and it disconnects without terminating Chrome. If that Chrome was not started with `--remote-debugging-port`, the result is `status: "error"` with an `actionRequired` naming the PID; close that Chrome window and retry.
+- The result is the usual 10-field contract with `prompt: ""` and `chatUrl` set to the requested chat. The command exits `0` only for `status: "ok"`.
+
 ## User-Owned Login Handoff & Account Switching
 
 1. `auth login` acquires the per-account lock and launches **100% stock native Google Chrome** (`--user-data-dir=<profileDir> --no-first-run --no-default-browser-check https://gemini.google.com/app`) with NO Playwright automation flags or CDP debugging flags.

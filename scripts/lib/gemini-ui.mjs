@@ -1263,8 +1263,63 @@ function deduplicateFilenames(filenames) {
 }
 
 /**
- * Click native Gemini download buttons while awaiting Playwright `download` events, save to resolved paths,
- * and validate every saved file is non-empty (`sizeBytes > 0`).
+ * Click one native download control and follow the format submenu when Gemini shows one.
+ *
+ * `isDownloadStarted` lets the download backend report that the click already began a download,
+ * so a plain click is not mistaken for a format menu that never appears.
+ */
+export async function clickNativeDownloadControl(page, button, target, opts = {}) {
+  const menuTimeoutMs = resolveNonNegativeMs(opts?.menuTimeoutMs, 2000, 'menuTimeoutMs');
+  const pollMs = resolvePositiveMs(opts?.pollMs, 100, 'pollMs');
+  const isDownloadStarted =
+    typeof opts?.isDownloadStarted === 'function' ? opts.isDownloadStarted : () => false;
+
+  await button.click();
+  const formatItem = await pollUntil(menuTimeoutMs, pollMs, () =>
+    isDownloadStarted() ? null : findDownloadFormatItem(page, target),
+  );
+  if (formatItem) {
+    await formatItem.click();
+  }
+}
+
+/**
+ * Default download backend: Playwright's `download` event for a browser this process launched.
+ */
+async function playwrightStartDownload(page, button, ctx) {
+  const downloadPromise = page.waitForEvent('download', { timeout: ctx.timeoutMs });
+  downloadPromise.catch(() => {});
+  let downloadStarted = false;
+  downloadPromise.then(
+    () => {
+      downloadStarted = true;
+    },
+    () => {
+      downloadStarted = true;
+    },
+  );
+  await ctx.clickControl(() => downloadStarted);
+  const download = await downloadPromise;
+  if (typeof download.failure === 'function') {
+    const failure = await download.failure();
+    if (failure) {
+      throw new Error(`Browser download failed: ${failure}`);
+    }
+  }
+  const suggested = typeof download.suggestedFilename === 'function' ? download.suggestedFilename() : '';
+  return {
+    suggestedFilename: suggested,
+    saveAs: (dest) => download.saveAs(dest),
+  };
+}
+
+/**
+ * Click native Gemini download buttons, save the media to resolved paths, and validate every saved
+ * file is non-empty (`sizeBytes > 0`).
+ *
+ * `opts.startDownload(page, button, { target, timeoutMs, clickControl })` may replace the download
+ * transport (for example the CDP session used on an attached Chrome) while sharing button discovery,
+ * format-menu handling, destination naming, de-duplication, and 0-byte rejection.
  */
 export async function downloadGeneratedMedia(page, opts) {
   if (!opts || typeof opts !== 'object') {
@@ -1274,6 +1329,8 @@ export async function downloadGeneratedMedia(page, opts) {
   if (!LOCATORS.targetTools[target]) {
     throw new Error(`Invalid target "${target}"`);
   }
+  const startDownload =
+    typeof opts.startDownload === 'function' ? opts.startDownload : playwrightStartDownload;
 
   const buttons = await findDownloadButtons(page);
   if (buttons.length === 0) {
@@ -1282,37 +1339,18 @@ export async function downloadGeneratedMedia(page, opts) {
 
   const downloads = [];
   for (const button of buttons) {
-    const downloadPromise = page.waitForEvent('download', { timeout: timeoutMs });
-    downloadPromise.catch(() => {});
-    let downloadStarted = false;
-    downloadPromise.then(
-      () => {
-        downloadStarted = true;
-      },
-      () => {
-        downloadStarted = true;
-      },
-    );
-    await button.click();
-    const formatItem = await pollUntil(2000, 100, () =>
-      downloadStarted ? null : findDownloadFormatItem(page, target),
-    );
-    if (formatItem) {
-      await formatItem.click();
-    }
-    const download = await downloadPromise;
-    if (typeof download.failure === 'function') {
-      const failure = await download.failure();
-      if (failure) {
-        throw new Error(`Browser download failed: ${failure}`);
-      }
-    }
+    const download = await startDownload(page, button, {
+      target,
+      timeoutMs,
+      clickControl: (isDownloadStarted) =>
+        clickNativeDownloadControl(page, button, target, { isDownloadStarted }),
+    });
     downloads.push(download);
   }
 
   const fallbackName = DEFAULT_FILENAME_BY_TARGET[target];
   const rawNames = downloads.map((dl) => {
-    const suggested = typeof dl.suggestedFilename === 'function' ? dl.suggestedFilename() : '';
+    const suggested = typeof dl?.suggestedFilename === 'function' ? dl.suggestedFilename() : dl?.suggestedFilename;
     return typeof suggested === 'string' && suggested.trim().length > 0 ? path.basename(suggested.trim()) : fallbackName;
   });
 
