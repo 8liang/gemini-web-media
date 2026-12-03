@@ -50,6 +50,8 @@ Every run prints exactly one JSON object on stdout:
 }
 ```
 
+With `--verify`, each `files[]` entry also carries `verification: { ok, format, width, height, error }` (`width`/`height` are pixel dimensions for images and `null` for non-images). `generate` results add an `attempts` array (`{ attempt, status, chatUrl, error }`) once a prompt was submitted; `recover` never includes one.
+
 ## CLI
 
 ```bash
@@ -59,7 +61,11 @@ node scripts/gemini-web-media.mjs generate \
   --target <image|video|music> \
   (--prompt <text> | --prompt-file <path> | --prompt -) \
   [--account <name>] [--output-dir <dir>] [--output <file>] \
-  [--timeout <sec>] [--max-attempts <n>] [--headed] [--backend <auto|playwright>]
+  [--timeout <sec>] [--max-attempts <n>] [--verify] [--headed] [--backend <auto|playwright>]
+
+node scripts/gemini-web-media.mjs recover \
+  --chat-url <https://gemini.google.com/app/<id>> --target <image|video|music> \
+  [--output-dir <dir> | --output <file>] [--verify]
 
 node scripts/gemini-web-media.mjs downloads snapshot|collect ...
 ```
@@ -67,6 +73,8 @@ node scripts/gemini-web-media.mjs downloads snapshot|collect ...
 - Use `--prompt-file` or `--prompt -` for multiline text so the shell cannot alter the prompt.
 - Default timeouts: `image` 180s, `music` 300s, `video` 480s.
 - Transient Gemini errors are retried once in a fresh chat (`--max-attempts 1..5`, default 2); policy, quota, and timeout failures are never retried.
+- `--verify` detects each file's type from its content headers (it does not decode the whole file) and adds `verification` to every `files[]` entry; a mismatch returns `status: "error"` but keeps the downloaded files listed and on disk. Music may arrive as an MP4/MOV/WebM video with a cover and still verifies.
+- `generate` reports every submitted attempt in `attempts[]` with that attempt's own `chatUrl`, so media that appears later in an earlier chat can still be fetched with `recover --chat-url`.
 - State lives in `${GEMINI_WEB_MEDIA_HOME:-~/.gemini-web-media}`; account profiles never leave the machine.
 
 ## Backends

@@ -4,7 +4,7 @@ import { VALID_STATUSES, VALID_TARGETS } from './constants.mjs';
 
 const SUBCOMMAND_COMMANDS = new Set(['auth', 'downloads']);
 
-const BOOLEAN_FLAGS = new Set(['headed', 'json', 'yes', 'help']);
+const BOOLEAN_FLAGS = new Set(['headed', 'json', 'yes', 'help', 'verify']);
 
 const VALUE_FLAGS = new Set([
   'target',
@@ -14,6 +14,7 @@ const VALUE_FLAGS = new Set([
   'output',
   'output-dir',
   'timeout',
+  'max-attempts',
   'label',
   'download-dir',
   'snapshot',
@@ -222,7 +223,7 @@ export function buildResult(fields = {}) {
     }
   }
 
-  return {
+  const result = {
     status,
     backend: fields.backend ?? 'playwright',
     account: fields.account ?? null,
@@ -234,6 +235,19 @@ export function buildResult(fields = {}) {
     actionRequired: fields.actionRequired ?? null,
     error: fields.error ?? null,
   };
+
+  // `attempts` is additive: appended after the canonical 10 fields and omitted
+  // entirely when no prompt submission was started.
+  if (Array.isArray(fields.attempts) && fields.attempts.length > 0) {
+    result.attempts = fields.attempts.map((entry, index) => ({
+      attempt: Number.isInteger(entry?.attempt) && entry.attempt > 0 ? entry.attempt : index + 1,
+      status: VALID_STATUSES.includes(entry?.status) ? entry.status : 'error',
+      chatUrl: typeof entry?.chatUrl === 'string' ? entry.chatUrl : null,
+      error: typeof entry?.error === 'string' ? entry.error : null,
+    }));
+  }
+
+  return result;
 }
 
 /**

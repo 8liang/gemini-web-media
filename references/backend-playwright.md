@@ -21,11 +21,13 @@ node scripts/gemini-web-media.mjs generate \
   --target <image|video|music> \
   (--prompt <text> | --prompt-file <path> | --prompt -) \
   [--account <name>] [--output-dir <dir>] [--output <file>] \
-  [--timeout <sec>] [--max-attempts <n>] [--headed] [--backend <auto|playwright>]
+  [--timeout <sec>] [--max-attempts <n>] [--verify] [--headed] [--backend <auto|playwright>]
 ```
 
 - Use `--prompt-file <path>` or `--prompt -` (stdin) for multiline prompts, quotes, or special characters so the shell never alters the verbatim prompt.
 - `--headed` runs Playwright with a visible Chrome window against the same `profileDir` if headless behavior needs visual inspection.
+- `--verify` detects each file's type from its content headers (not its extension, and without decoding the whole file), adds `verification: { ok, format, width, height, error }` to every `files[]` entry, and reports pixel dimensions for PNG, JPEG (walking EXIF/ICC/C2PA segments to the SOF), WebP, and GIF. MP4/MOV/WebM and MP3/WAV/OGG/FLAC/M4A are recognized without loading whole videos. A mismatch returns `status: "error"` but keeps the files on disk and listed; generation is never retried because of verification. `music` accepts an MP4/MOV/WebM container because Gemini may deliver music with a cover as video.
+- `generate` results include `attempts[]` (`{ attempt, status, chatUrl, error }`) once a prompt was submitted. Each entry keeps that attempt's own `chatUrl` (or `null` for a bare `/app`), so a chat that produced media only after a retry can be fetched with `recover --chat-url`.
 - Environment overrides: `GEMINI_WEB_MEDIA_HOME` (state home), `GEMINI_CHROME_PATH` (Chrome binary path).
 
 ### Recover an existing chat
@@ -35,7 +37,7 @@ node scripts/gemini-web-media.mjs recover \
   --chat-url <https://gemini.google.com/app/<id>> \
   --target <image|video|music> \
   [--account <name>] [--output-dir <dir> | --output <file>] \
-  [--timeout <sec>] [--headed]
+  [--timeout <sec>] [--verify] [--headed]
 ```
 
 - Downloads media that already exists in a chat without selecting a tool, typing, or submitting a prompt. It also waits for a generation that is still running in that chat (`--timeout` matches the `generate` defaults).

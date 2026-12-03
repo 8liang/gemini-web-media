@@ -25,13 +25,13 @@ Usage:
     --target <image|video|music> \\
     (--prompt <text> | --prompt-file <path> | --prompt -) \\
     [--account <name>] [--output-dir <dir>] [--output <file>] \\
-    [--timeout <sec>] [--max-attempts <n>] [--headed] [--backend <auto|playwright>]
+    [--timeout <sec>] [--max-attempts <n>] [--verify] [--headed] [--backend <auto|playwright>]
 
   node scripts/gemini-web-media.mjs recover \\
     --chat-url <https://gemini.google.com/app/<id>> \\
     --target <image|video|music> \\
     [--account <name>] [--output-dir <dir> | --output <file>] \\
-    [--timeout <sec>] [--headed]
+    [--timeout <sec>] [--verify] [--headed]
 
   node scripts/gemini-web-media.mjs downloads snapshot [--download-dir <dir>] [--output <file>]
   node scripts/gemini-web-media.mjs downloads collect \\
@@ -49,7 +49,6 @@ async function dispatchAuth(subcommand, positionals, flags) {
         account: flags.account,
         label: flags.label,
         timeoutSec: flags.timeout,
-        maxAttempts: flags['max-attempts'],
         headed: Boolean(flags.headed),
       });
     case 'list':
@@ -145,6 +144,8 @@ async function main() {
         outputDir: flags['output-dir'],
         output: flags.output,
         timeoutSec: flags.timeout,
+        maxAttempts: flags['max-attempts'],
+        verify: Boolean(flags.verify),
         headed: Boolean(flags.headed),
         backend: flags.backend,
       });
@@ -156,6 +157,7 @@ async function main() {
         outputDir: flags['output-dir'],
         output: flags.output,
         timeoutSec: flags.timeout,
+        verify: Boolean(flags.verify),
         headed: Boolean(flags.headed),
       });
     } else {

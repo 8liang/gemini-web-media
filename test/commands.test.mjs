@@ -326,6 +326,15 @@ test('runGenerate retries once on a Gemini transient error and succeeds on the s
     assert.equal(res.chatUrl, 'https://gemini.google.com/app/attempt-2');
     assert.equal(waitCalls, 2);
     assert.equal(getCloseCalls(), 1);
+    assert.deepEqual(res.attempts, [
+      {
+        attempt: 1,
+        status: 'error',
+        chatUrl: 'https://gemini.google.com/app/attempt-1',
+        error: 'Something went wrong. Please try again later.',
+      },
+      { attempt: 2, status: 'ok', chatUrl: 'https://gemini.google.com/app/attempt-2', error: null },
+    ]);
     assert.deepEqual(
       events.filter((e) => e === 'ensureNewChat' || e === 'selectCreationTool:video' || e === 'submitVerbatimPrompt:a paper boat' || e === 'waitForGenerationResult' || e === 'downloadGeneratedMedia'),
       [
@@ -393,6 +402,366 @@ test('runGenerate rejects maxAttempts outside 1..5', async () => {
     assert.match(res.error, /maxAttempts/);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('CLI parses --max-attempts for generate in both forms and rejects 9 before any Chrome lookup', () => {
+  const home = makeTempDir('gwm-cli-max-attempts-');
+  try {
+    const env = {
+      ...process.env,
+      GEMINI_WEB_MEDIA_HOME: home,
+      // A bogus path makes the environment check fail loudly if it runs before validation.
+      GEMINI_CHROME_PATH: path.join(home, 'no-such-chrome'),
+    };
+
+    for (const args of [
+      ['generate', '--target', 'image', '--prompt', 'hi', '--max-attempts', '9'],
+      ['generate', '--target', 'image', '--prompt', 'hi', '--max-attempts=9'],
+    ]) {
+      const res = spawnSync(process.execPath, [CLI_PATH, ...args], { encoding: 'utf8', env });
+      assert.notEqual(res.status, 0, args.join(' '));
+      const lines = res.stdout.trim().split('\n');
+      assert.equal(lines.length, 1, args.join(' '));
+      const json = JSON.parse(lines[0]);
+      assert.equal(json.status, 'error');
+      assert.match(json.error, /between 1 and 5/, args.join(' '));
+      assert.doesNotMatch(json.error, /Chrome executable/i, args.join(' '));
+      assert.equal(json.actionRequired, null);
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('runGenerate records each submitted attempt with its own chat URL and never reuses a previous one', async () => {
+  const home = makeTempDir('gwm-cmd-gen-attempts-');
+  try {
+    await upsertAccount(home, 'default', { setActiveIfEmpty: true });
+    const run = (overrides, opts = {}) =>
+      runGenerate({ target: 'image', prompt: 'hi', homeDir: home, retryDelayMs: 0, ...opts }, createFakeBrowserDeps([], overrides).deps);
+
+    // quota, policy, and timeout preserve their chat URL on the single submitted attempt
+    {
+      const res = await run({
+        waitForGenerationResult: async () => ({
+          status: 'quota_exceeded',
+          replyText: 'Daily limit reached',
+          chatUrl: 'https://gemini.google.com/app/q1',
+          error: 'Daily limit reached',
+        }),
+      });
+      assert.equal(res.status, 'quota_exceeded');
+      assert.deepEqual(res.attempts, [
+        { attempt: 1, status: 'quota_exceeded', chatUrl: 'https://gemini.google.com/app/q1', error: 'Daily limit reached' },
+      ]);
+    }
+    {
+      const res = await run({
+        waitForGenerationResult: async () => ({
+          status: 'policy_refused',
+          chatUrl: 'https://gemini.google.com/app/p1',
+          error: 'Refused',
+        }),
+      });
+      assert.equal(res.status, 'policy_refused');
+      assert.deepEqual(res.attempts, [
+        { attempt: 1, status: 'policy_refused', chatUrl: 'https://gemini.google.com/app/p1', error: 'Refused' },
+      ]);
+    }
+    {
+      const res = await run({
+        waitForGenerationResult: async () => ({
+          status: 'timeout',
+          chatUrl: 'https://gemini.google.com/app/t1',
+          error: 'Timed out waiting',
+        }),
+      });
+      assert.equal(res.status, 'timeout');
+      assert.deepEqual(res.attempts, [
+        { attempt: 1, status: 'timeout', chatUrl: 'https://gemini.google.com/app/t1', error: 'Timed out waiting' },
+      ]);
+    }
+
+    // exhausted retries keep one entry per submitted attempt
+    {
+      let waitCalls = 0;
+      const res = await run(
+        {
+          waitForGenerationResult: async () => {
+            waitCalls += 1;
+            return {
+              status: 'error',
+              chatUrl: `https://gemini.google.com/app/try-${waitCalls}`,
+              retryable: true,
+              error: `transient ${waitCalls}`,
+            };
+          },
+        },
+        { maxAttempts: 2 },
+      );
+      assert.equal(res.status, 'error');
+      assert.equal(waitCalls, 2);
+      assert.deepEqual(res.attempts, [
+        { attempt: 1, status: 'error', chatUrl: 'https://gemini.google.com/app/try-1', error: 'transient 1' },
+        { attempt: 2, status: 'error', chatUrl: 'https://gemini.google.com/app/try-2', error: 'transient 2' },
+      ]);
+      assert.equal(res.chatUrl, 'https://gemini.google.com/app/try-2');
+    }
+
+    // a later attempt failing at tool selection adds no entry for that attempt
+    {
+      let selectCalls = 0;
+      const res = await run(
+        {
+          selectCreationTool: async () => {
+            selectCalls += 1;
+            return selectCalls === 1 ? { ok: true } : { ok: false, status: 'tool_unavailable', error: 'tool gone' };
+          },
+          waitForGenerationResult: async () => ({
+            status: 'error',
+            chatUrl: 'https://gemini.google.com/app/first-attempt',
+            retryable: true,
+            error: 'transient',
+          }),
+        },
+        { maxAttempts: 2 },
+      );
+      assert.equal(res.status, 'tool_unavailable');
+      assert.deepEqual(res.attempts, [
+        { attempt: 1, status: 'error', chatUrl: 'https://gemini.google.com/app/first-attempt', error: 'transient' },
+      ]);
+    }
+
+    // exceptions thrown from submit, wait, and download still record the attempt
+    {
+      const res = await run({
+        submitVerbatimPrompt: async () => {
+          throw new Error('Composer disappeared');
+        },
+      });
+      assert.equal(res.status, 'error');
+      assert.deepEqual(res.attempts, [
+        { attempt: 1, status: 'error', chatUrl: null, error: 'Composer disappeared' },
+      ]);
+    }
+    {
+      const res = await run({
+        waitForGenerationResult: async () => {
+          throw new Error('Wait exploded');
+        },
+      });
+      assert.equal(res.status, 'error');
+      assert.deepEqual(res.attempts, [
+        { attempt: 1, status: 'error', chatUrl: null, error: 'Wait exploded' },
+      ]);
+    }
+    {
+      const res = await run({
+        downloadGeneratedMedia: async () => {
+          throw new Error('Download exploded');
+        },
+      });
+      assert.equal(res.status, 'error');
+      assert.deepEqual(res.attempts, [
+        {
+          attempt: 1,
+          status: 'error',
+          chatUrl: 'https://gemini.google.com/app/chat-123',
+          error: 'Download exploded',
+        },
+      ]);
+    }
+
+    // a bare /app URL is not a chat URL for the attempt entry
+    {
+      const res = await run({
+        waitForGenerationResult: async () => ({
+          status: 'ready',
+          replyText: 'done',
+          chatUrl: GEMINI_URL,
+        }),
+      });
+      assert.equal(res.status, 'ok');
+      assert.equal(res.chatUrl, GEMINI_URL);
+      assert.deepEqual(res.attempts, [{ attempt: 1, status: 'ok', chatUrl: null, error: null }]);
+    }
+
+    // a stale page URL left over from an earlier attempt is never copied into the next entry
+    {
+      let waitCalls = 0;
+      const { deps, page } = createFakeBrowserDeps([], {
+        ensureNewChat: async (currentPage) => {
+          if (waitCalls >= 1) {
+            currentPage.setUrl('https://gemini.google.com/app/first-chat');
+          }
+        },
+        waitForGenerationResult: async () => {
+          waitCalls += 1;
+          if (waitCalls === 1) {
+            return {
+              status: 'error',
+              chatUrl: 'https://gemini.google.com/app/first-chat',
+              retryable: true,
+              error: 'transient',
+            };
+          }
+          return { status: 'error', retryable: false, error: 'stale page url' };
+        },
+      });
+      const res = await runGenerate(
+        { target: 'image', prompt: 'hi', homeDir: home, retryDelayMs: 0, maxAttempts: 2 },
+        deps,
+      );
+      assert.equal(res.status, 'error');
+      assert.deepEqual(res.attempts, [
+        {
+          attempt: 1,
+          status: 'error',
+          chatUrl: 'https://gemini.google.com/app/first-chat',
+          error: 'transient',
+        },
+        { attempt: 2, status: 'error', chatUrl: null, error: 'stale page url' },
+      ]);
+      assert.equal(page.url(), 'https://gemini.google.com/app/first-chat');
+    }
+
+    // no submission -> no attempts field at all
+    {
+      const res = await run({
+        selectCreationTool: async () => ({ ok: false, status: 'tool_unavailable', error: 'No tool' }),
+      });
+      assert.equal(res.status, 'tool_unavailable');
+      assert.equal(Object.hasOwn(res, 'attempts'), false);
+      assert.deepEqual(Object.keys(res).sort(), [
+        'account', 'actionRequired', 'backend', 'chatUrl', 'error', 'files', 'prompt', 'replyText', 'status', 'target',
+      ]);
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+function pngBytes(width, height) {
+  const buf = Buffer.alloc(33);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+  buf.writeUInt32BE(13, 8);
+  buf.write('IHDR', 12, 'latin1');
+  buf.writeUInt32BE(width, 16);
+  buf.writeUInt32BE(height, 20);
+  buf[24] = 8;
+  buf[25] = 6;
+  return buf;
+}
+
+function fakeDownloadWriting(bytes, filename, mimeType) {
+  return async (_page, opts) => {
+    const outDir = opts.outputDir ?? makeTempDir('gwm-verify-out-');
+    fs.mkdirSync(outDir, { recursive: true });
+    const filePath = path.join(outDir, filename);
+    fs.writeFileSync(filePath, bytes);
+    return [{ path: filePath, filename, mimeType, sizeBytes: bytes.length }];
+  };
+}
+
+test('runGenerate --verify adds content verification and keeps files on mismatch without retrying', async () => {
+  const home = makeTempDir('gwm-cmd-gen-verify-');
+  const outDir = makeTempDir('gwm-cmd-gen-verify-out-');
+  try {
+    await upsertAccount(home, 'default', { setActiveIfEmpty: true });
+    const png = pngBytes(64, 48);
+
+    let waitCalls = 0;
+    let selectCalls = 0;
+    const okDeps = createFakeBrowserDeps([], {
+      selectCreationTool: async () => {
+        selectCalls += 1;
+        return { ok: true };
+      },
+      waitForGenerationResult: async () => {
+        waitCalls += 1;
+        return { status: 'ready', replyText: 'here you go', chatUrl: 'https://gemini.google.com/app/v1' };
+      },
+      downloadGeneratedMedia: fakeDownloadWriting(png, 'verified.png', 'image/png'),
+    }).deps;
+
+    const okRes = await runGenerate(
+      { target: 'image', prompt: 'hi', outputDir: outDir, homeDir: home, verify: true },
+      okDeps,
+    );
+    assert.equal(okRes.status, 'ok');
+    assert.equal(waitCalls, 1);
+    assert.equal(selectCalls, 1);
+    assert.deepEqual(okRes.files[0].verification, {
+      ok: true,
+      format: 'png',
+      width: 64,
+      height: 48,
+      error: null,
+    });
+    assert.deepEqual(okRes.attempts, [
+      { attempt: 1, status: 'ok', chatUrl: 'https://gemini.google.com/app/v1', error: null },
+    ]);
+
+    // Target image/video mismatch: status error, files kept, generation never retried.
+    waitCalls = 0;
+    selectCalls = 0;
+    const mismatchOut = makeTempDir('gwm-cmd-gen-verify-bad-');
+    try {
+      const mismatchDeps = createFakeBrowserDeps([], {
+        selectCreationTool: async () => {
+          selectCalls += 1;
+          return { ok: true };
+        },
+        waitForGenerationResult: async () => {
+          waitCalls += 1;
+          return { status: 'ready', replyText: 'here you go', chatUrl: 'https://gemini.google.com/app/v2' };
+        },
+        downloadGeneratedMedia: fakeDownloadWriting(png, 'mismatch.png', 'image/png'),
+      }).deps;
+
+      const badRes = await runGenerate(
+        {
+          target: 'video',
+          prompt: 'hi',
+          outputDir: mismatchOut,
+          homeDir: home,
+          verify: true,
+          retryDelayMs: 0,
+        },
+        mismatchDeps,
+      );
+      assert.equal(badRes.status, 'error');
+      assert.equal(waitCalls, 1);
+      assert.equal(selectCalls, 1);
+      assert.equal(badRes.files.length, 1);
+      assert.equal(badRes.files[0].verification.ok, false);
+      assert.equal(badRes.files[0].verification.format, 'png');
+      assert.match(badRes.files[0].verification.error, /png/);
+      assert.match(badRes.error, /verification/i);
+      assert.ok(badRes.actionRequired);
+      assert.equal(badRes.attempts.length, 1);
+      assert.equal(badRes.attempts[0].status, 'error');
+      assert.match(badRes.attempts[0].error, /verification/i);
+      assert.equal(fs.existsSync(badRes.files[0].path), true);
+      assert.ok(badRes.files[0].sizeBytes > 0);
+    } finally {
+      fs.rmSync(mismatchOut, { recursive: true, force: true });
+    }
+
+    // Without --verify, files stay exactly as before.
+    const plainDeps = createFakeBrowserDeps([], {
+      downloadGeneratedMedia: fakeDownloadWriting(png, 'plain.png', 'image/png'),
+    }).deps;
+    const plainRes = await runGenerate(
+      { target: 'image', prompt: 'hi', homeDir: home },
+      plainDeps,
+    );
+    assert.equal(plainRes.status, 'ok');
+    assert.equal(Object.hasOwn(plainRes.files[0], 'verification'), false);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(outDir, { recursive: true, force: true });
   }
 });
 

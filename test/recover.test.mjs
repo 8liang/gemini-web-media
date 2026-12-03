@@ -328,6 +328,85 @@ test('recover: free profile uses the Playwright launcher, returns the 10-field c
   }
 });
 
+test('recover: --verify reports content verification and keeps files when it fails', async () => {
+  const home = makeTempDir('gwm-recover-verify-');
+  const outDir = makeTempDir('gwm-recover-verify-out-');
+  try {
+    await upsertAccount(home, 'default', { setActiveIfEmpty: true });
+    const png = Buffer.alloc(33);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png, 0);
+    png.writeUInt32BE(13, 8);
+    png.write('IHDR', 12, 'latin1');
+    png.writeUInt32BE(32, 16);
+    png.writeUInt32BE(24, 20);
+
+    const downloadWriting = (filename) => async (_page, opts) => {
+      const dir = opts.outputDir ?? makeTempDir('gwm-recover-verify-dl-');
+      fs.mkdirSync(dir, { recursive: true });
+      const filePath = path.join(dir, filename);
+      fs.writeFileSync(filePath, png);
+      return [{ path: filePath, filename, mimeType: 'image/png', sizeBytes: png.length }];
+    };
+
+    const okDeps = createFakeBrowserDeps([], {
+      downloadGeneratedMedia: downloadWriting('recovered-verified.png'),
+    }).deps;
+    const okRes = await runRecover(
+      {
+        target: 'image',
+        chatUrl: CHAT_URL,
+        outputDir: outDir,
+        homeDir: home,
+        verify: true,
+        chatUrlGraceMs: 50,
+        pollMs: 10,
+      },
+      okDeps,
+    );
+    assert.equal(okRes.status, 'ok');
+    assert.deepEqual(okRes.files[0].verification, {
+      ok: true,
+      format: 'png',
+      width: 32,
+      height: 24,
+      error: null,
+    });
+    assert.equal(Object.hasOwn(okRes, 'attempts'), false);
+
+    const badOut = makeTempDir('gwm-recover-verify-bad-');
+    try {
+      const badDeps = createFakeBrowserDeps([], {
+        downloadGeneratedMedia: downloadWriting('recovered-mismatch.png'),
+      }).deps;
+      const badRes = await runRecover(
+        {
+          target: 'video',
+          chatUrl: CHAT_URL,
+          outputDir: badOut,
+          homeDir: home,
+          verify: true,
+          chatUrlGraceMs: 50,
+          pollMs: 10,
+        },
+        badDeps,
+      );
+      assert.equal(badRes.status, 'error');
+      assert.equal(badRes.files.length, 1);
+      assert.equal(badRes.files[0].verification.ok, false);
+      assert.equal(badRes.files[0].verification.format, 'png');
+      assert.match(badRes.error, /verification/i);
+      assert.ok(badRes.actionRequired);
+      assert.equal(Object.hasOwn(badRes, 'attempts'), false);
+      assert.equal(fs.existsSync(badRes.files[0].path), true);
+    } finally {
+      fs.rmSync(badOut, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
 test('recover: a busy profile attaches over the verified CDP port, opens its own tab, and disconnects', async () => {
   const home = makeTempDir('gwm-recover-attach-');
   const outDir = makeTempDir('gwm-recover-attach-out-');

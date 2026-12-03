@@ -132,6 +132,18 @@ test('parseCliArgs parses auth, downloads, generate, --flag=value, booleans, and
   assert.equal(parseCliArgs(['generate', '--headed=true']).flags.headed, true);
   assert.equal(parseCliArgs(['generate', '--headed=']).flags.headed, true);
   assert.throws(() => parseCliArgs(['generate', '--headed=maybe']), /invalid boolean/i);
+
+  const maxAttemptsSpace = parseCliArgs(['generate', '--max-attempts', '3']);
+  assert.equal(maxAttemptsSpace.flags['max-attempts'], '3');
+  assert.deepEqual(maxAttemptsSpace.positionals, []);
+  assert.equal(parseCliArgs(['generate', '--max-attempts=4']).flags['max-attempts'], '4');
+
+  const verify = parseCliArgs(['generate', '--verify']);
+  assert.equal(verify.flags.verify, true);
+  const verifyRecover = parseCliArgs(['recover', '--verify', '--chat-url', 'https://gemini.google.com/app/abc']);
+  assert.equal(verifyRecover.flags.verify, true);
+  assert.equal(parseCliArgs(['generate', '--verify=false']).flags.verify, false);
+  assert.throws(() => parseCliArgs(['generate', '--verify=maybe']), /invalid boolean/i);
 });
 
 test('resolvePromptInput preserves verbatim text including leading dashes, quotes, newlines, and emoji', async () => {
@@ -225,6 +237,43 @@ test('buildResult enforces 10-field contract and forbids ok status with empty or
   });
   assert.equal(authList.ready, true);
   assert.deepEqual(authList.accounts, []);
+});
+
+test('buildResult keeps the 10 fields first and appends attempts only when an attempt was submitted', () => {
+  const base = {
+    status: 'error',
+    backend: 'playwright',
+    account: 'default',
+    target: 'image',
+    prompt: 'hi',
+    chatUrl: null,
+    files: [],
+    replyText: '',
+    actionRequired: null,
+    error: 'boom',
+  };
+  const withoutAttempts = buildResult(base);
+  assert.deepEqual(Object.keys(withoutAttempts), [
+    'status', 'backend', 'account', 'target', 'prompt', 'chatUrl', 'files', 'replyText', 'actionRequired', 'error',
+  ]);
+  assert.equal(Object.hasOwn(withoutAttempts, 'attempts'), false);
+  assert.equal(Object.hasOwn(buildResult({ ...base, attempts: [] }), 'attempts'), false);
+
+  const withAttempts = buildResult({
+    ...base,
+    attempts: [
+      { attempt: 1, status: 'error', chatUrl: 'https://gemini.google.com/app/one', error: 'transient' },
+      { attempt: 2, status: 'ok', chatUrl: null, error: null },
+    ],
+  });
+  assert.deepEqual(Object.keys(withAttempts), [
+    'status', 'backend', 'account', 'target', 'prompt', 'chatUrl', 'files', 'replyText', 'actionRequired', 'error', 'attempts',
+  ]);
+  assert.deepEqual(withAttempts.attempts, [
+    { attempt: 1, status: 'error', chatUrl: 'https://gemini.google.com/app/one', error: 'transient' },
+    { attempt: 2, status: 'ok', chatUrl: null, error: null },
+  ]);
+  assert.equal(withoutAttempts.status, 'error');
 });
 
 test('buildResult rejects status ok when any file has missing, non-finite, or non-object sizeBytes', () => {

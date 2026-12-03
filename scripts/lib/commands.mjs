@@ -4,6 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   DEFAULT_TIMEOUTS_SEC,
   GEMINI_URL,
+  VALID_STATUSES,
   VALID_TARGETS,
 } from './constants.mjs';
 import {
@@ -42,6 +43,7 @@ import {
   submitVerbatimPrompt,
   waitForGenerationResult,
 } from './gemini-ui.mjs';
+import { verifyMediaFile } from './media-verify.mjs';
 import {
   getDiagnosticsDir,
   getProfileDir,
@@ -554,6 +556,86 @@ function buildGenerateFailure(fields) {
 }
 
 /**
+ * Return the chat URL only when it addresses an actual conversation.
+ * A bare `/app` URL, `about:blank`, and anything else become null.
+ */
+function normalizeAttemptChatUrl(raw) {
+  try {
+    return parseChatUrl(raw).chatUrl;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve the chat URL belonging to the current attempt only. A URL equal to an
+ * earlier attempt's chat is treated as stale page state, not as this attempt's chat.
+ */
+function resolveAttemptChatUrl(pageUrl, genResUrl, attempts) {
+  const candidate = normalizeAttemptChatUrl(genResUrl) ?? normalizeAttemptChatUrl(pageUrl);
+  if (!candidate) {
+    return null;
+  }
+  return attempts.some((entry) => entry.chatUrl === candidate) ? null : candidate;
+}
+
+function mapAttemptStatus(status) {
+  if (status === 'ready') {
+    return 'ok';
+  }
+  return VALID_STATUSES.includes(status) ? status : 'error';
+}
+
+/**
+ * Attach content verification to each downloaded file. Verification never throws
+ * upstream and never mutates the file on disk.
+ */
+async function verifyDownloadedFiles(files, target, verifyFn) {
+  const verified = [];
+  for (const file of files) {
+    let verification;
+    try {
+      verification = await verifyFn(file?.path, { target });
+    } catch (err) {
+      verification = {
+        ok: false,
+        format: null,
+        width: null,
+        height: null,
+        error: err?.message ?? String(err),
+      };
+    }
+    if (!verification || typeof verification !== 'object') {
+      verification = {
+        ok: false,
+        format: null,
+        width: null,
+        height: null,
+        error: 'Verification returned no result.',
+      };
+    }
+    verified.push({ ...file, verification });
+  }
+  return verified;
+}
+
+function describeVerificationFailure(files) {
+  const failed = files.filter((file) => file?.verification && file.verification.ok === false);
+  if (failed.length === 0) {
+    return null;
+  }
+  const details = failed
+    .map((file) => `${file.filename ?? file.path}: ${file.verification.error ?? 'unknown format'}`)
+    .join('; ');
+  return {
+    error: `Downloaded media failed verification: ${details}`,
+    actionRequired:
+      'The downloaded files were kept at the paths in files[] with their verification details. ' +
+      'Generation was not retried; inspect the files before generating again.',
+  };
+}
+
+/**
  * Execute the canonical 7-step Gemini web media generation workflow under an exclusive account lock.
  */
 export async function runGenerate(opts = {}, deps = {}) {
@@ -663,6 +745,8 @@ export async function runGenerate(opts = {}, deps = {}) {
   const retryDelayMs = Number.isFinite(Number(opts?.retryDelayMs))
     ? Math.max(0, Number(opts.retryDelayMs))
     : 5000;
+  const verify = Boolean(opts?.verify);
+  const verifyFn = deps?.verifyMediaFile ?? verifyMediaFile;
 
   const envCheck = await checkPlaywrightAndChrome(env, deps);
   if (!envCheck.ok) {
@@ -719,6 +803,7 @@ export async function runGenerate(opts = {}, deps = {}) {
 
       return withPlaywrightPage(deps, { profileDir, headed: Boolean(opts?.headed) }, async (page) => {
         let lastUrl = null;
+        const attempts = [];
         try {
           log(`Opening ${GEMINI_URL} for account "${account}"...`);
           await page.goto(GEMINI_URL, { waitUntil: 'domcontentloaded' });
@@ -773,6 +858,7 @@ export async function runGenerate(opts = {}, deps = {}) {
                   chatUrl: safePageUrl(page) ?? lastUrl,
                   actionRequired: `Gemini UI changed while selecting "${target}". Inspect diagnostics in ${diagnosticsDir}.`,
                   error: toolRes.error ?? 'Gemini UI changed.',
+                  attempts,
                 });
               }
 
@@ -785,6 +871,7 @@ export async function runGenerate(opts = {}, deps = {}) {
                   chatUrl: safePageUrl(page) ?? lastUrl,
                   actionRequired: `Account "${account}" is not signed in. Run auth login --account ${account}.`,
                   error: toolRes.error ?? 'Authentication required.',
+                  attempts,
                 });
               }
 
@@ -796,6 +883,7 @@ export async function runGenerate(opts = {}, deps = {}) {
                 chatUrl: safePageUrl(page) ?? lastUrl,
                 actionRequired: `Creation tool "${target}" is unavailable for account "${account}".`,
                 error: toolRes?.error ?? `Creation tool "${target}" is unavailable.`,
+                attempts,
               });
             }
 
@@ -803,16 +891,37 @@ export async function runGenerate(opts = {}, deps = {}) {
             // short beat so the first turn is not submitted against a text-only tool set.
             await delay(500);
 
-            log('Submitting prompt verbatim...');
-            await submitPromptFn(page, prompt);
+            const attemptRecord = { attempt, status: 'error', chatUrl: null, error: null };
+            try {
+              log('Submitting prompt verbatim...');
+              await submitPromptFn(page, prompt);
+            } catch (err) {
+              attemptRecord.chatUrl = resolveAttemptChatUrl(safePageUrl(page), null, attempts);
+              attemptRecord.error = err?.message ?? String(err);
+              attempts.push(attemptRecord);
+              throw err;
+            }
 
-            log(`Waiting for ${target} generation...`);
-            const genRes = await waitGenFn(page, {
-              target,
-              timeoutMs,
-              pollMs: opts?.pollMs,
-            });
+            let genRes;
+            try {
+              log(`Waiting for ${target} generation...`);
+              genRes = await waitGenFn(page, {
+                target,
+                timeoutMs,
+                pollMs: opts?.pollMs,
+              });
+            } catch (err) {
+              attemptRecord.chatUrl = resolveAttemptChatUrl(safePageUrl(page), null, attempts);
+              attemptRecord.error = err?.message ?? String(err);
+              attempts.push(attemptRecord);
+              throw err;
+            }
+
             lastUrl = genRes?.chatUrl || safePageUrl(page) || lastUrl;
+            attemptRecord.chatUrl = resolveAttemptChatUrl(safePageUrl(page), genRes?.chatUrl, attempts);
+            attemptRecord.status = mapAttemptStatus(genRes?.status);
+            attemptRecord.error = typeof genRes?.error === 'string' ? genRes.error : null;
+            attempts.push(attemptRecord);
 
             if (genRes?.status === 'quota_exceeded') {
               return buildGenerateFailure({
@@ -824,6 +933,7 @@ export async function runGenerate(opts = {}, deps = {}) {
                 replyText: genRes.replyText ?? '',
                 actionRequired: 'Account quota exceeded. Switch accounts with auth use or retry later.',
                 error: genRes.error ?? 'Quota exceeded.',
+                attempts,
               });
             }
 
@@ -837,6 +947,7 @@ export async function runGenerate(opts = {}, deps = {}) {
                 replyText: genRes.replyText ?? '',
                 actionRequired: 'Gemini refused the prompt due to safety or content policy.',
                 error: genRes.error ?? 'Generation refused by safety/content policy.',
+                attempts,
               });
             }
 
@@ -851,18 +962,47 @@ export async function runGenerate(opts = {}, deps = {}) {
                 replyText: genRes.replyText ?? '',
                 actionRequired: 'Generation timed out. Check chatUrl in browser to see if generation finished.',
                 error: genRes.error ?? 'Timed out waiting for generation.',
+                attempts,
               });
             }
 
             if (genRes?.status === 'ready') {
               log('Downloading generated media...');
-              const files = await downloadFn(page, {
-                target,
-                outputDir,
-                output,
-                cwd,
-                now: opts?.now,
-              });
+              let files;
+              try {
+                files = await downloadFn(page, {
+                  target,
+                  outputDir,
+                  output,
+                  cwd,
+                  now: opts?.now,
+                });
+              } catch (err) {
+                attemptRecord.status = 'error';
+                attemptRecord.error = err?.message ?? String(err);
+                throw err;
+              }
+
+              if (verify) {
+                files = await verifyDownloadedFiles(files, target, verifyFn);
+                const verificationFailure = describeVerificationFailure(files);
+                if (verificationFailure) {
+                  attemptRecord.status = 'error';
+                  attemptRecord.error = verificationFailure.error;
+                  return buildGenerateFailure({
+                    status: 'error',
+                    account,
+                    target,
+                    prompt,
+                    chatUrl: lastUrl,
+                    files,
+                    replyText: genRes.replyText ?? '',
+                    actionRequired: verificationFailure.actionRequired,
+                    error: verificationFailure.error,
+                    attempts,
+                  });
+                }
+              }
 
               return buildResult({
                 status: 'ok',
@@ -875,6 +1015,7 @@ export async function runGenerate(opts = {}, deps = {}) {
                 replyText: genRes.replyText ?? '',
                 actionRequired: null,
                 error: null,
+                attempts,
               });
             }
 
@@ -892,6 +1033,7 @@ export async function runGenerate(opts = {}, deps = {}) {
               chatUrl: lastUrl,
               replyText: genRes?.replyText ?? '',
               error: genRes?.error ?? 'Generation did not produce downloadable media.',
+              attempts,
             });
           }
 
@@ -902,6 +1044,7 @@ export async function runGenerate(opts = {}, deps = {}) {
             prompt,
             chatUrl: safePageUrl(page) ?? lastUrl,
             error: 'Generation attempts exhausted.',
+            attempts,
           });
         } catch (err) {
           return buildGenerateFailure({
@@ -911,6 +1054,7 @@ export async function runGenerate(opts = {}, deps = {}) {
             prompt,
             chatUrl: safePageUrl(page) ?? lastUrl,
             error: err?.message ?? String(err),
+            attempts,
           });
         }
       });
@@ -1116,6 +1260,8 @@ export async function runRecover(opts = {}, deps = {}) {
   } catch (err) {
     return buildRecoverFailure({ status: 'error', account, target, chatUrl, error: err.message });
   }
+  const verify = Boolean(opts?.verify);
+  const verifyFn = deps?.verifyMediaFile ?? verifyMediaFile;
 
   const checkPw = !deps?.launchPlaywrightContext || Boolean(deps?.isPlaywrightAvailable);
   if (checkPw) {
@@ -1256,7 +1402,7 @@ export async function runRecover(opts = {}, deps = {}) {
       }
 
       log('Downloading media from the existing chat...');
-      const files = await downloadFn(page, {
+      let files = await downloadFn(page, {
         target,
         outputDir,
         output,
@@ -1264,6 +1410,24 @@ export async function runRecover(opts = {}, deps = {}) {
         now: opts?.now,
         startDownload,
       });
+
+      if (verify) {
+        files = await verifyDownloadedFiles(files, target, verifyFn);
+        const verificationFailure = describeVerificationFailure(files);
+        if (verificationFailure) {
+          return buildRecoverFailure({
+            status: 'error',
+            backend,
+            account,
+            target,
+            chatUrl,
+            files,
+            replyText: genRes.replyText ?? '',
+            actionRequired: verificationFailure.actionRequired,
+            error: verificationFailure.error,
+          });
+        }
+      }
 
       return buildResult({
         status: 'ok',
