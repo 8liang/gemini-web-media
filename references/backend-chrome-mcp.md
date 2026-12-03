@@ -61,14 +61,37 @@ Lease files live under `<state>/locks/cdp-<sha256-prefix>.lease` (directory `070
   - Keep the Chrome tab open.
   - Stop automation immediately and return `status: "auth_required"` or `status: "challenge_required"` so the user can manually log in or switch accounts in Chrome.
 
+## Files Left in the Calling Project
+
+`@playwright/mcp` writes snapshots and console logs to `.playwright-mcp/` in the working directory of the session that mounted it, which is the calling project rather than this skill. They can contain account details and chat content, so suggest adding `.playwright-mcp/` to that project's `.gitignore`, and never commit them.
+
 ## Strict Prohibitions
 
 - **NEVER** call `evaluate_script`, `browser_evaluate`, or any JS-execution tool to modify page scripts/DOM, hook `fetch`/`XHR`, spoof `navigator.webdriver`, or extract cookies/tokens.
 - **NEVER** intercept network responses or replay private RPC endpoints; always download via Gemini's native UI button.
 
-## Download Snapshot & Collection
+## Downloading the Result
 
-Chrome MCP does not stream Playwright download events directly, so capture downloads via the CLI helpers:
+### Preferred: `recover`
+
+Once the turn has finished, copy the chat URL (`https://gemini.google.com/app/<id>`) and run:
+
+```bash
+node scripts/gemini-web-media.mjs recover \
+  --chat-url <url> --target <image|video|music> \
+  [--account <name>] [--output-dir <dir> | --output <file>] [--verify]
+```
+
+It attaches to the same open Chrome over CDP, opens the chat in its own tab, clicks Gemini's native Download button, and saves straight to the requested path. It needs no driver lease, submits nothing, and leaves your tab and Chrome open. It downloads only the latest model turn.
+
+Do not write a one-off CDP download script. If you maintain code that does this, the measured behaviour is:
+
+- `browser.close()` on a Playwright `connectOverCDP` browser only disconnects; Chrome stays alive.
+- Several CDP clients usually share this Chrome (one per mounted session), and the last `Browser.setDownloadBehavior` call wins for all of them. A plain Playwright `download` event is therefore unreliable here. `recover` sets `allowAndName` with events enabled on its own session, accepts only downloads started by its own page's frames, and restores `default` afterwards. See `scripts/lib/cdp-session.mjs`.
+
+### Fallback: snapshot and collect
+
+If `recover` cannot attach (for example with `chrome-devtools-mcp` on a Chrome that is not the account profile), capture the download through the CLI helpers:
 
 1. Determine Chrome's download directory (`~/Downloads` by default, or set `GEMINI_CHROME_DOWNLOAD_DIR` if customized).
 2. Capture a pre-click baseline snapshot:

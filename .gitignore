@@ -3,3 +3,4 @@ gemini-web-media-output/
 .playwright-mcp/
 .DS_Store
 *.log
+.t3-orca/

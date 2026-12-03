@@ -2,7 +2,7 @@
 
 Agent Skill + CLI for generating **images, videos, and music** through the real Gemini web UI (`https://gemini.google.com/app`) in a user-owned browser session.
 
-It always opens a fresh chat, selects the target tool from the `+` menu (`制作图片` / `制作视频` / `制作音乐`), sends the prompt **verbatim**, waits for the completed turn, and downloads the native media file.
+It always opens a fresh chat, selects the target tool from the `+` menu (`制作图片` / `制作视频` / `制作音乐`), sends the prompt it is given **verbatim** (the calling agent may author a richer prompt beforehand), waits for the completed turn, and downloads the native media file.
 
 ## Requirements
 
@@ -122,7 +122,8 @@ Chrome stays alive after the MCP server exits, so before attaching to an existin
 - Playwright refuses to launch if another Chrome is using the same profile. The CLI diagnoses the holder before failing: a verified same-account Chrome (for example an open `chrome-mcp` session) is reported with its PID and CDP port, and `actionRequired` offers `backend=chrome-mcp` (set `GEMINI_CHROME_CDP_PORT` when the port is not `9333`) or `recover --chat-url ...` for media already generated; an ordinary or unverifiable window is reported with its PID and a close-and-retry instruction. A raw `ProcessSingleton` failure is never returned.
 - A stale `SingletonLock` whose PID was reused by an unrelated process is ignored; only a live process whose `--user-data-dir` still names the profile blocks generation.
 - T3 preview downloads land in `~/.t3/userdata/server-browser/downloads/<hash>/` with UUID names; rename using `preview_status.downloads[].fileName`.
-- Chrome MCP over CDP downloads through Chrome's own download directory (`~/Downloads` by default) and does not emit MCP download events.
+- Chrome MCP over CDP downloads through Chrome's own download directory (`~/Downloads` by default) and does not emit MCP download events. Use `recover --chat-url` to save finished media directly to a chosen path.
+- `@playwright/mcp` writes page snapshots to `.playwright-mcp/` in the calling project; add it to that project's `.gitignore`.
 - A signed-in account may lack a creation tool entirely (e.g. a lock icon on `制作视频` that opens an upgrade paywall on free accounts); the CLI reports `tool_unavailable` instead of falling back to plain chat.
 
 ## As an Agent Skill

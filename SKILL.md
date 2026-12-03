@@ -5,7 +5,7 @@ description: Use when an upstream agent or user wants to generate images, videos
 
 # Gemini Web Media
 
-Generate `image`, `video`, or `music` media through `https://gemini.google.com/app` in a real browser, download native media files, and return structured JSON results.
+Generate media through `https://gemini.google.com/app` in a real browser, download native files, and return JSON.
 
 ## Contract
 
@@ -21,11 +21,11 @@ Generate `image`, `video`, or `music` media through `https://gemini.google.com/a
    - `2. t3-preview` when `preview_*` tools are available in the harness
    - `3. chrome-mcp` when Chrome MCP tools are available
    - Fallback to `playwright` (`auth login` handoff) when Playwright + Chrome are ready with zero saved accounts
-3. When `backend` is explicit (`playwright`, `t3-preview`, or `chrome-mcp`), use it strictly and **never silently fall back** if unavailable.
+3. When `backend` is explicit, use it strictly and **never silently fall back**.
 
 ## Non-Negotiable Red Lines
 
-- **Verbatim prompt only:** Pass `prompt` unchanged. Never rewrite, expand, polish, translate, or wrap it.
+- **Verbatim prompt only:** Send the final `prompt` unchanged; never rewrite, expand, polish, translate, or wrap it. Callers may author a richer prompt beforehand, but never alter exact wording the user supplied.
 - **No plain-text fallback:** Always start a New Chat and pick the target tool via `+` (and `More tools` / `更多工具` if needed). Never fall back to plain chat or model/mode switching.
 - **No script mutation or private RPCs:** Never inject JS, hook `fetch`/`XHR`, spoof `navigator.webdriver`, or replay private endpoints.
 - **User-owned auth:** Never probe `storageState`, export cookies/Keychain secrets, auto-fill passwords, or bypass CAPTCHA/2FA. Return `auth_required` or `challenge_required` for user handoff.
@@ -36,11 +36,12 @@ Generate `image`, `video`, or `music` media through `https://gemini.google.com/a
 
 | Rationalization | Required Action |
 | :--- | :--- |
-| "Prompt is terse / user said make it look great" | Send `prompt` verbatim; upstream caller owns prompt authoring. |
+| "Prompt is terse" | Send `prompt` verbatim; the caller owns authoring. |
+| "Download failed, so regenerate" | Run `node scripts/gemini-web-media.mjs recover --chat-url <url> --target <target>` first. |
 | "Target tool missing on top-level `+` menu" | Check `More tools` / `更多工具`; if absent or disabled, return `tool_unavailable`. |
-| "Hit login or CAPTCHA / user said hurry" | Stop immediately, keep login visible if open, return `auth_required` or `challenge_required`. |
-| "Need a clearer status like `blocked`" | Emit only the 9 contract `status` values; never invent ad-hoc status names. |
-| "Probe `storageState` or switch model selector" | Follow the canonical UI flow and backend routing rules instead. |
+| "Hit login or CAPTCHA / user said hurry" | Stop, keep login visible, return `auth_required` or `challenge_required`. |
+| "Need a clearer status like `blocked`" | Emit only the 9 contract `status` values. |
+| "Probe `storageState` or switch model selector" | Follow the canonical UI flow and routing rules. |
 
 ## References
 
