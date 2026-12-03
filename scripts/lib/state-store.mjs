@@ -148,7 +148,10 @@ export async function saveConfigAtomic(homeDir, config) {
   }
 }
 
-function isPidAlive(pid) {
+/**
+ * Reused by the driver lease so stale-lock detection has one implementation.
+ */
+export function isPidAlive(pid) {
   try {
     process.kill(pid, 0);
     return true;
@@ -161,7 +164,7 @@ function isPidAlive(pid) {
   }
 }
 
-function createExclusiveLockFile(lockPath, payload) {
+export function createExclusiveLockFile(lockPath, payload) {
   const fd = fs.openSync(lockPath, 'wx', PRIVATE_FILE_MODE);
   let closed = false;
   try {
@@ -192,7 +195,7 @@ function createExclusiveLockFile(lockPath, payload) {
   }
 }
 
-function releaseVerifiedLockFile(lockPath, ownership) {
+export function releaseVerifiedLockFile(lockPath, ownership) {
   let stat;
   try {
     stat = fs.lstatSync(lockPath);
@@ -237,7 +240,7 @@ function releaseVerifiedLockFile(lockPath, ownership) {
   }
 }
 
-function inspectLockFile(lockPath) {
+export function inspectLockFile(lockPath) {
   let stat;
   try {
     stat = fs.lstatSync(lockPath);

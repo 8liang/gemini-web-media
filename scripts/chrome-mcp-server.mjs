@@ -10,6 +10,9 @@ import {
   parseUserDataDirFromCommandString,
 } from './lib/chrome-launcher.mjs';
 import { verifyCdpProfile } from './lib/cdp-endpoint.mjs';
+import { createDriverLease, resolveDriverLeaseIdleMs } from './lib/driver-lease.mjs';
+import { createLeaseProxy } from './lib/mcp-lease-proxy.mjs';
+import { resolveStateHome } from './lib/state-store.mjs';
 
 // CDP ownership lives in lib so the CLI can verify endpoints without importing this server module.
 export {
@@ -133,6 +136,8 @@ export function ownsBrowserProcess(childPid, verification) {
   return pids.includes(childPid);
 }
 
+const SHUTDOWN_DRAIN_MS = 3000;
+
 async function closeBrowser(port) {
   try {
     const version = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
@@ -202,9 +207,40 @@ async function main() {
   }
 
   const mcpArgs = buildMcpArgs(config);
-  const mcp = config.mcpCli
-    ? spawn(process.execPath, [config.mcpCli, ...mcpArgs], { stdio: 'inherit' })
-    : spawn(config.mcpCommand, mcpArgs, { stdio: 'inherit' });
+  const mcpCommand = config.mcpCli || config.mcpCommand;
+  const spawnMcp = () =>
+    config.mcpCli
+      ? spawn(process.execPath, [config.mcpCli, ...mcpArgs], {
+          stdio: ['pipe', 'pipe', 'inherit'],
+        })
+      : spawn(config.mcpCommand, mcpArgs, { stdio: ['pipe', 'pipe', 'inherit'] });
+
+  // The lease is only taken on the first tools/call (see lib/mcp-lease-proxy.mjs), so an
+  // idle session never blocks another session from mounting its MCP server.
+  const lease = createDriverLease({
+    stateHome: resolveStateHome(process.env),
+    profileDir: config.profileDir,
+    account: config.account,
+    port: config.port,
+    idleMs: resolveDriverLeaseIdleMs(process.env),
+  });
+
+  let proxy;
+  try {
+    proxy = createLeaseProxy({
+      input: process.stdin,
+      output: process.stdout,
+      spawnChild: spawnMcp,
+      lease,
+      account: config.account,
+    });
+  } catch (err) {
+    process.stderr.write(
+      `Failed to start the Chrome MCP server "${mcpCommand}": ${err?.message || err}\n`,
+    );
+    process.exit(1);
+  }
+  const mcp = proxy.child;
 
   const cleanup = async () => {
     // Keep the browser alive by default: MCP clients reconnect and restart servers between turns,
@@ -219,17 +255,46 @@ async function main() {
     }
   };
 
-  mcp.on('exit', async (code) => {
+  let shuttingDown = false;
+  const shutdown = async (code) => {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
+    try {
+      await lease.release();
+    } catch {
+      // Best-effort: a stale lease expires on its own.
+    }
+    // Flush relayed stdout before exiting so the last response is not truncated.
+    // Bounded: a client that stopped reading must not keep this wrapper alive.
+    await Promise.race([proxy.flush(), delay(SHUTDOWN_DRAIN_MS)]);
     await cleanup();
-    process.exit(code ?? 0);
+    process.exit(code);
+  };
+
+  // `exit` can fire while the final response is still in the stdout pipe; `close` fires once it
+  // has been read. The timer covers a grandchild that inherited the pipe and keeps it open.
+  mcp.on('exit', (code) => {
+    setTimeout(() => void shutdown(code ?? 0), SHUTDOWN_DRAIN_MS);
+  });
+  mcp.on('close', (code) => {
+    void shutdown(code ?? 0);
+  });
+  mcp.on('error', (err) => {
+    process.stderr.write(
+      `Failed to start the Chrome MCP server "${mcpCommand}": ${err?.message || err}. ` +
+        'Install @playwright/mcp (npm install -g @playwright/mcp) or set ' +
+        'GEMINI_PLAYWRIGHT_MCP_CLI to its cli.js path.\n',
+    );
+    void shutdown(1);
   });
   for (const signal of ['SIGINT', 'SIGTERM']) {
-    process.on(signal, async () => {
+    process.on(signal, () => {
       try {
         mcp.kill(signal);
       } catch {}
-      await cleanup();
-      process.exit(0);
+      void shutdown(0);
     });
   }
 }

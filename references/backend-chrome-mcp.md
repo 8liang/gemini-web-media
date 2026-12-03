@@ -31,6 +31,17 @@ Chrome is kept alive after the MCP server exits. Before attaching to an already-
 Newly added MCP servers are mounted when the agent session starts; an already-running conversation may need a new session before its `browser_*` tools appear.
 Some harnesses preload only a subset of `browser_*` tools. If `browser_type`, `browser_press_key`, or `browser_wait_for` is missing, run tool search once instead of assuming the backend is unavailable.
 
+## One driver per account
+
+Several agent sessions normally attach their own wrapper to the same Chrome. To stop them navigating each other's tabs, only one session at a time may drive an account:
+
+- The wrapper takes a **driver lease lazily on the first `tools/call`**. Mounting, `initialize`, `ping`, `tools/list`, notifications, resources, and prompts never need it, so idle sessions always mount.
+- The lease is heartbeat while a forwarded tool call is in flight. Without activity it expires after 180s (`GEMINI_CDP_LEASE_IDLE_MS`, integer ≥ 5000), and the next session's `tools/call` takes over. Leases are released on a completed `browser_close`, MCP server exit, client stdin close, and SIGINT/SIGTERM.
+- A refused `tools/call` returns `isError: true` naming the holding PID, its working directory, and how long until the lease goes idle. **No browser action was performed.** Wait a few seconds and retry, or ask the user which session should drive. Do **not** kill the other process: it may be mid-generation, and killing it aborts that turn.
+- Media that already finished can be fetched without the driver lease: `node scripts/gemini-web-media.mjs recover --chat-url <url> --target <image|video|music>`.
+
+Lease files live under `<state>/locks/cdp-<sha256-prefix>.lease` (directory `0700`, file `0600`) and contain no secrets. They are separate from the CLI's `<account>.lock`.
+
 ## Tool Mapping (`chrome-devtools-mcp` vs `@playwright/mcp`)
 
 | Action | `chrome-devtools-mcp` | `@playwright/mcp` |

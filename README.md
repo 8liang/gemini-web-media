@@ -94,6 +94,7 @@ Environment variables:
 - `GEMINI_PLAYWRIGHT_MCP_CLI` (absolute path to `@playwright/mcp/cli.js` when it is not on `PATH`)
 - `GEMINI_MCP_ACTION_TIMEOUT_MS` (default `15000`; Gemini's animated controls exceed MCP's 5s default)
 - `GEMINI_CHROME_CLOSE_ON_EXIT` (`1` closes a Chrome the wrapper launched when the MCP server exits; default keeps it alive)
+- `GEMINI_CDP_LEASE_IDLE_MS` (default `180000`, minimum `5000`; how long an idle session keeps the browser driver lease before another session may take over)
 
 > Do **not** start `@playwright/mcp --user-data-dir` against a signed-in profile. Playwright's default mock keychain cannot decrypt those cookies and can clear them. Always attach over CDP to a normally launched Chrome.
 
