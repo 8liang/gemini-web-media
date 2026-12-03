@@ -396,41 +396,223 @@ test('runGenerate rejects maxAttempts outside 1..5', async () => {
   }
 });
 
-test('runGenerate refuses to launch Playwright when the Chrome profile is already in use', async () => {
+function verifiedAttach(port = 9333, ownerPid = 4242) {
+  return async () => ({
+    ok: true,
+    reason: 'verified',
+    port,
+    ownerPid,
+    commandLine: null,
+    verification: null,
+    error: null,
+  });
+}
+
+function unverifiedAttach(reason, port = null, ownerPid = 4242) {
+  return async () => ({
+    ok: false,
+    reason,
+    port,
+    ownerPid,
+    commandLine: null,
+    verification: null,
+    error: null,
+  });
+}
+
+test('runGenerate refuses to launch Playwright when the Chrome profile is already in use without a CDP endpoint', async () => {
   const home = makeTempDir('gwm-cmd-gen-busy-');
   try {
     await upsertAccount(home, 'default', { setActiveIfEmpty: true });
     const events = [];
     const { deps } = createFakeBrowserDeps(events, {
       isProfileInUse: async () => ({ inUse: true, pid: 4242 }),
+      resolveCdpAttachTarget: unverifiedAttach('no-debugging-port'),
     });
     const res = await runGenerate({ target: 'image', prompt: 'hi', homeDir: home }, deps);
 
     assert.equal(res.status, 'error');
     assert.match(res.actionRequired, /in use by PID 4242/);
-    assert.match(res.actionRequired, /backend=chrome-mcp/);
+    assert.match(res.actionRequired, /not started with --remote-debugging-port/);
+    assert.match(res.actionRequired, /Close that Chrome window and retry generate/);
+    assert.doesNotMatch(res.actionRequired, /backend=chrome-mcp/);
+    assert.doesNotMatch(res.actionRequired, /recover/i);
+    assert.doesNotMatch(res.actionRequired, /same account/i);
     assert.equal(events.includes('launchPlaywrightContext'), false);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
 
-test('runGenerate maps a raw ProcessSingleton launch failure to an actionable profile-in-use error', async () => {
-  const home = makeTempDir('gwm-cmd-gen-singleton-');
+test('runGenerate preflight reports a verified same-account Chrome with its real CDP port', async () => {
+  const home = makeTempDir('gwm-cmd-gen-verified-');
   try {
     await upsertAccount(home, 'default', { setActiveIfEmpty: true });
-    const { deps } = createFakeBrowserDeps([], {
-      launchPlaywrightContext: async () => {
-        throw new Error(
-          'browserType.launchPersistentContext: Failed to create a ProcessSingleton for your profile directory.',
-        );
-      },
+
+    for (const port of [9333, 9555]) {
+      const events = [];
+      const { deps } = createFakeBrowserDeps(events, {
+        isProfileInUse: async () => ({ inUse: true, pid: 4242 }),
+        resolveCdpAttachTarget: verifiedAttach(port),
+      });
+      const res = await runGenerate({ target: 'image', prompt: 'hi', homeDir: home }, deps);
+
+      assert.equal(res.status, 'error');
+      assert.equal(res.backend, 'playwright');
+      assert.equal(res.account, 'default');
+      assert.equal(res.target, 'image');
+      assert.equal(res.prompt, 'hi');
+      assert.equal(res.chatUrl, null);
+      assert.deepEqual(res.files, []);
+      assert.equal(res.replyText, '');
+      assert.match(res.actionRequired, /same account's Chrome/);
+      assert.match(res.actionRequired, /in use by PID 4242/);
+      assert.match(res.actionRequired, new RegExp(`CDP port ${port}`));
+      assert.match(res.actionRequired, /backend=chrome-mcp/);
+      assert.match(
+        res.actionRequired,
+        /recover --chat-url <url> --target image --account default/,
+      );
+      if (port === 9333) {
+        assert.equal(res.actionRequired.includes('GEMINI_CHROME_CDP_PORT'), false);
+      } else {
+        assert.match(res.actionRequired, /GEMINI_CHROME_CDP_PORT=9555/);
+      }
+      assert.match(res.error, /already in use/i);
+      assert.match(res.error, /PID 4242/);
+      assert.equal(events.includes('launchPlaywrightContext'), false);
+      assert.deepEqual(Object.keys(res).sort(), [
+        'account',
+        'actionRequired',
+        'backend',
+        'chatUrl',
+        'error',
+        'files',
+        'prompt',
+        'replyText',
+        'status',
+        'target',
+      ]);
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('runGenerate preflight never claims same-account for a mismatched or unverifiable endpoint', async () => {
+  const home = makeTempDir('gwm-cmd-gen-verifyfail-');
+  try {
+    await upsertAccount(home, 'default', { setActiveIfEmpty: true });
+    const events = [];
+    const { deps } = createFakeBrowserDeps(events, {
+      isProfileInUse: async () => ({ inUse: true, pid: 4242 }),
+      resolveCdpAttachTarget: unverifiedAttach('verification-failed', 9555),
     });
     const res = await runGenerate({ target: 'image', prompt: 'hi', homeDir: home }, deps);
 
     assert.equal(res.status, 'error');
-    assert.match(res.error, /already in use/i);
-    assert.match(res.actionRequired, /backend=chrome-mcp/);
+    assert.match(res.actionRequired, /CDP port 9555 could not be verified/);
+    assert.match(res.actionRequired, /Close that Chrome window and retry generate/);
+    assert.doesNotMatch(res.actionRequired, /same account/i);
+    assert.doesNotMatch(res.actionRequired, /backend=chrome-mcp/);
+    assert.doesNotMatch(res.actionRequired, /recover/i);
+    assert.equal(events.includes('launchPlaywrightContext'), false);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('runGenerate preflight falls back to the generic message when diagnosis throws or hangs', async () => {
+  const home = makeTempDir('gwm-cmd-gen-diagnosis-fail-');
+  try {
+    await upsertAccount(home, 'default', { setActiveIfEmpty: true });
+
+    {
+      const events = [];
+      const { deps } = createFakeBrowserDeps(events, {
+        isProfileInUse: async () => ({ inUse: true, pid: 4242 }),
+        resolveCdpAttachTarget: async () => {
+          throw new Error('diagnosis exploded');
+        },
+      });
+      const res = await runGenerate({ target: 'image', prompt: 'hi', homeDir: home }, deps);
+      assert.equal(res.status, 'error');
+      assert.match(res.actionRequired, /in use by PID 4242/);
+      assert.match(res.actionRequired, /Close that Chrome window and retry generate/);
+      assert.doesNotMatch(res.actionRequired, /same account/i);
+      assert.equal(events.includes('launchPlaywrightContext'), false);
+    }
+
+    {
+      const events = [];
+      const { deps } = createFakeBrowserDeps(events, {
+        isProfileInUse: async () => ({ inUse: true, pid: 4242 }),
+        resolveCdpAttachTarget: () => new Promise(() => {}),
+        profileDiagnosisTimeoutMs: 25,
+      });
+      const started = Date.now();
+      const res = await runGenerate({ target: 'image', prompt: 'hi', homeDir: home }, deps);
+      const elapsed = Date.now() - started;
+      assert.ok(elapsed < 1500, `expected a bounded diagnosis, took ${elapsed}ms`);
+      assert.equal(res.status, 'error');
+      assert.match(res.actionRequired, /Close that Chrome window and retry generate/);
+      assert.doesNotMatch(res.actionRequired, /same account/i);
+      assert.equal(events.includes('launchPlaywrightContext'), false);
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('runGenerate catch path diagnoses the holder instead of always suggesting chrome-mcp', async () => {
+  const home = makeTempDir('gwm-cmd-gen-singleton-');
+  try {
+    await upsertAccount(home, 'default', { setActiveIfEmpty: true });
+
+    // Preflight sees a free profile; the launch then loses the race to a verified chrome-mcp Chrome.
+    {
+      let profileChecks = 0;
+      let launchCalls = 0;
+      const { deps } = createFakeBrowserDeps([], {
+        isProfileInUse: async () =>
+          profileChecks++ === 0 ? { inUse: false, pid: null } : { inUse: true, pid: 4242 },
+        resolveCdpAttachTarget: verifiedAttach(9333),
+        launchPlaywrightContext: async () => {
+          launchCalls += 1;
+          throw new Error(
+            'browserType.launchPersistentContext: Failed to create a ProcessSingleton for your profile directory.',
+          );
+        },
+      });
+      const res = await runGenerate({ target: 'image', prompt: 'hi', homeDir: home }, deps);
+
+      assert.equal(res.status, 'error');
+      assert.match(res.error, /already in use/i);
+      assert.match(res.actionRequired, /same account's Chrome/);
+      assert.match(res.actionRequired, /in use by PID 4242/);
+      assert.match(res.actionRequired, /backend=chrome-mcp/);
+      assert.equal(profileChecks, 2);
+      assert.equal(launchCalls, 1);
+    }
+
+    // No holder can be found in the catch path: close-and-retry, no false chrome-mcp advice.
+    {
+      const { deps } = createFakeBrowserDeps([], {
+        isProfileInUse: async () => ({ inUse: false, pid: null }),
+        launchPlaywrightContext: async () => {
+          throw new Error(
+            'browserType.launchPersistentContext: Failed to create a ProcessSingleton for your profile directory.',
+          );
+        },
+      });
+      const res = await runGenerate({ target: 'image', prompt: 'hi', homeDir: home }, deps);
+
+      assert.equal(res.status, 'error');
+      assert.match(res.error, /already in use/i);
+      assert.match(res.actionRequired, /Close that Chrome window and retry generate/);
+      assert.doesNotMatch(res.actionRequired, /backend=chrome-mcp/);
+      assert.doesNotMatch(res.actionRequired, /same account/i);
+    }
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -473,6 +655,7 @@ test('auth status and auth login map a raw ProcessSingleton failure to an action
       );
 
     const statusDeps = createFakeBrowserDeps([], {
+      isProfileInUse: async () => ({ inUse: false, pid: null }),
       launchPlaywrightContext: async () => {
         throw singletonError();
       },
@@ -481,9 +664,11 @@ test('auth status and auth login map a raw ProcessSingleton failure to an action
     assert.equal(statusRes.status, 'error');
     assert.match(statusRes.error, /already in use/i);
     assert.match(statusRes.actionRequired, /Close that Chrome window/);
+    assert.doesNotMatch(statusRes.actionRequired, /backend=chrome-mcp/);
     assert.doesNotMatch(statusRes.actionRequired, /ProcessSingleton/);
 
     const loginDeps = createFakeBrowserDeps([], {
+      isProfileInUse: async () => ({ inUse: false, pid: null }),
       spawnNativeChromeForLogin: async () => ({ exitCode: 0, timedOut: false }),
       launchPlaywrightContext: async () => {
         throw singletonError();
@@ -493,7 +678,63 @@ test('auth status and auth login map a raw ProcessSingleton failure to an action
     assert.equal(loginRes.status, 'error');
     assert.match(loginRes.error, /already in use/i);
     assert.match(loginRes.actionRequired, /Close that Chrome window/);
+    assert.doesNotMatch(loginRes.actionRequired, /backend=chrome-mcp/);
     assert.doesNotMatch(loginRes.actionRequired, /ProcessSingleton/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('auth login and auth status catch paths point at the verified same-account Chrome window', async () => {
+  const home = makeTempDir('gwm-cmd-auth-verified-holder-');
+  try {
+    await upsertAccount(home, 'work', { setActiveIfEmpty: true });
+    const singletonError = () =>
+      new Error(
+        'browserType.launchPersistentContext: Failed to create a ProcessSingleton for your profile directory.',
+      );
+
+    let loginLaunchCalls = 0;
+    const loginDeps = createFakeBrowserDeps([], {
+      isProfileInUse: async () => ({ inUse: true, pid: 4242 }),
+      resolveCdpAttachTarget: verifiedAttach(9333),
+      spawnNativeChromeForLogin: async () => ({ exitCode: 0, timedOut: false }),
+      launchPlaywrightContext: async () => {
+        loginLaunchCalls += 1;
+        throw singletonError();
+      },
+    }).deps;
+    const loginRes = await runAuthLogin({ account: 'work', homeDir: home }, loginDeps);
+    assert.equal(loginRes.status, 'error');
+    assert.equal(loginRes.state, null);
+    assert.equal(loginRes.emailHint, null);
+    assert.match(loginRes.error, /already in use/i);
+    assert.match(loginRes.actionRequired, /same account's Chrome/);
+    assert.match(loginRes.actionRequired, /in use by PID 4242/);
+    assert.match(loginRes.actionRequired, /CDP port 9333/);
+    assert.match(loginRes.actionRequired, /Sign in directly in that open Chrome window/);
+    assert.match(loginRes.actionRequired, /auth login --account work/);
+    assert.doesNotMatch(loginRes.actionRequired, /recover/i);
+    assert.equal(loginLaunchCalls, 1);
+
+    let statusLaunchCalls = 0;
+    const statusDeps = createFakeBrowserDeps([], {
+      isProfileInUse: async () => ({ inUse: true, pid: 4242 }),
+      resolveCdpAttachTarget: verifiedAttach(9333),
+      launchPlaywrightContext: async () => {
+        statusLaunchCalls += 1;
+        throw singletonError();
+      },
+    }).deps;
+    const statusRes = await runAuthStatus({ account: 'work', homeDir: home }, statusDeps);
+    assert.equal(statusRes.status, 'error');
+    assert.equal(statusRes.state, null);
+    assert.equal(statusRes.url, null);
+    assert.match(statusRes.actionRequired, /same account's Chrome/);
+    assert.match(statusRes.actionRequired, /Check the sign-in directly in that open Chrome window/);
+    assert.match(statusRes.actionRequired, /auth status --account work/);
+    assert.doesNotMatch(statusRes.actionRequired, /recover/i);
+    assert.equal(statusLaunchCalls, 1);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

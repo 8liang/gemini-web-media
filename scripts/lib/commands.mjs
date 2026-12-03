@@ -26,6 +26,7 @@ import {
   withCdpBrowser,
 } from './cdp-session.mjs';
 import { verifyCdpProfile } from './cdp-endpoint.mjs';
+import { diagnoseProfileInUse } from './profile-diagnosis.mjs';
 import {
   collectDownloadedFiles,
   resolveDownloadDir,
@@ -66,15 +67,6 @@ function defaultLog(message) {
 
 export function isProfileInUseError(message) {
   return PROFILE_IN_USE_RE.test(String(message ?? ''));
-}
-
-function profileInUseActionRequired(profileDir, { suggestChromeMcp = false } = {}) {
-  const base =
-    `Chrome profile "${profileDir}" is in use by another instance. ` +
-    'Close that Chrome window (for example the chrome-mcp session) and retry.';
-  return suggestChromeMcp
-    ? `${base} Alternatively, run generation with backend=chrome-mcp instead of the local Playwright CLI.`
-    : base;
 }
 
 function getEnv(opts, deps) {
@@ -321,13 +313,18 @@ export async function runAuthLogin(opts = {}, deps = {}) {
   } catch (err) {
     const message = err?.message ?? String(err);
     if (isProfileInUseError(message)) {
+      const diagnosis = await diagnoseProfileInUse(profileDir, {
+        command: 'auth login',
+        account,
+        deps,
+      });
       return {
         status: 'error',
         account,
         state: null,
         emailHint: null,
-        actionRequired: profileInUseActionRequired(profileDir),
-        error: 'Chrome profile is already in use by another instance.',
+        actionRequired: diagnosis.actionRequired,
+        error: diagnosis.error,
       };
     }
     return {
@@ -469,14 +466,19 @@ export async function runAuthStatus(opts = {}, deps = {}) {
   } catch (err) {
     const message = err?.message ?? String(err);
     if (isProfileInUseError(message)) {
+      const diagnosis = await diagnoseProfileInUse(profileDir, {
+        command: 'auth status',
+        account,
+        deps,
+      });
       return {
         status: 'error',
         account,
         state: null,
         emailHint: null,
         url: null,
-        actionRequired: profileInUseActionRequired(profileDir),
-        error: 'Chrome profile is already in use by another instance.',
+        actionRequired: diagnosis.actionRequired,
+        error: diagnosis.error,
       };
     }
     return {
@@ -695,15 +697,20 @@ export async function runGenerate(opts = {}, deps = {}) {
       try {
         const profileState = await profileInUseFn(profileDir);
         if (profileState?.inUse) {
+          const diagnosis = await diagnoseProfileInUse(profileDir, {
+            command: 'generate',
+            pid: profileState.pid,
+            account,
+            target,
+            deps,
+          });
           return buildGenerateFailure({
             status: 'error',
             account,
             target,
             prompt,
-            actionRequired:
-              `Chrome profile "${profileDir}" is in use by PID ${profileState.pid}. ` +
-              'Close that Chrome window (for example the chrome-mcp session), or use backend=chrome-mcp instead of playwright.',
-            error: `Chrome profile is already in use by another instance (PID ${profileState.pid}).`,
+            actionRequired: diagnosis.actionRequired,
+            error: diagnosis.error,
           });
         }
       } catch {
@@ -911,13 +918,19 @@ export async function runGenerate(opts = {}, deps = {}) {
   } catch (err) {
     const message = err?.message ?? String(err);
     if (isProfileInUseError(message)) {
+      const diagnosis = await diagnoseProfileInUse(profileDir, {
+        command: 'generate',
+        account,
+        target,
+        deps,
+      });
       return buildGenerateFailure({
         status: 'error',
         account,
         target,
         prompt,
-        actionRequired: profileInUseActionRequired(profileDir, { suggestChromeMcp: true }),
-        error: 'Chrome profile is already in use by another instance.',
+        actionRequired: diagnosis.actionRequired,
+        error: diagnosis.error,
       });
     }
     return buildGenerateFailure({
@@ -1353,13 +1366,19 @@ export async function runRecover(opts = {}, deps = {}) {
   } catch (err) {
     const message = err?.message ?? String(err);
     if (isProfileInUseError(message)) {
+      const diagnosis = await diagnoseProfileInUse(profileDir, {
+        command: 'recover',
+        account,
+        target,
+        deps,
+      });
       return buildRecoverFailure({
         status: 'error',
         account,
         target,
         chatUrl,
-        actionRequired: `Chrome profile "${profileDir}" is in use by another instance. Close that Chrome window and retry recover.`,
-        error: 'Chrome profile is already in use by another instance.',
+        actionRequired: diagnosis.actionRequired,
+        error: diagnosis.error,
       });
     }
     return buildRecoverFailure({ status: 'error', account, target, chatUrl, error: message });

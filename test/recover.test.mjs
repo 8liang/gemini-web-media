@@ -506,6 +506,108 @@ test('recover: failed CDP ownership verification returns an actionable error nam
   }
 });
 
+test('recover: catch-path diagnosis names a verified same-account holder and suggests retrying recover', async () => {
+  const home = makeTempDir('gwm-recover-catch-holder-');
+  try {
+    await upsertAccount(home, 'default', { setActiveIfEmpty: true });
+    const events = [];
+    let profileChecks = 0;
+    let launchCalls = 0;
+    const { deps } = createFakeBrowserDeps(events, {
+      // Preflight sees a free profile; the launch then loses the race to a verified chrome-mcp Chrome.
+      isProfileInUse: async () =>
+        profileChecks++ === 0 ? { inUse: false, pid: null } : { inUse: true, pid: 4242 },
+      resolveCdpAttachTarget: async () => ({
+        ok: true,
+        reason: 'verified',
+        port: 9333,
+        ownerPid: 4242,
+        error: null,
+      }),
+      launchPlaywrightContext: async () => {
+        launchCalls += 1;
+        throw new Error(
+          'browserType.launchPersistentContext: Failed to create a ProcessSingleton for your profile directory.',
+        );
+      },
+      connectOverCDP: async () => {
+        events.push('connectOverCDP');
+        throw new Error('must never connect from the diagnosis');
+      },
+    });
+
+    const res = await runRecover(
+      { target: 'image', chatUrl: CHAT_URL, homeDir: home, chatUrlGraceMs: 50, pollMs: 10 },
+      deps,
+    );
+
+    assert.equal(res.status, 'error');
+    assert.equal(res.backend, 'playwright');
+    assert.equal(res.chatUrl, CHAT_URL);
+    assert.match(res.error, /already in use/i);
+    assert.match(res.actionRequired, /same account's Chrome/);
+    assert.match(res.actionRequired, /in use by PID 4242/);
+    assert.match(res.actionRequired, /CDP port 9333/);
+    assert.match(res.actionRequired, /Retry recover/);
+    assert.equal(profileChecks, 2);
+    assert.equal(events.includes('connectOverCDP'), false);
+    assert.equal(launchCalls, 1);
+    assert.deepEqual(Object.keys(res).sort(), [
+      'account',
+      'actionRequired',
+      'backend',
+      'chatUrl',
+      'error',
+      'files',
+      'prompt',
+      'replyText',
+      'status',
+      'target',
+    ]);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('recover: catch-path diagnosis without a verified endpoint asks to close the window', async () => {
+  const home = makeTempDir('gwm-recover-catch-unverified-');
+  try {
+    await upsertAccount(home, 'default', { setActiveIfEmpty: true });
+    const { deps } = createFakeBrowserDeps([], {
+      // Preflight sees a free profile; the catch path then finds an ordinary Chrome window.
+      isProfileInUse: (() => {
+        let checks = 0;
+        return async () => (checks++ === 0 ? { inUse: false, pid: null } : { inUse: true, pid: 4242 });
+      })(),
+      resolveCdpAttachTarget: async () => ({
+        ok: false,
+        reason: 'no-debugging-port',
+        port: null,
+        ownerPid: 4242,
+        error: null,
+      }),
+      launchPlaywrightContext: async () => {
+        throw new Error(
+          'browserType.launchPersistentContext: Failed to create a ProcessSingleton for your profile directory.',
+        );
+      },
+    });
+
+    const res = await runRecover(
+      { target: 'image', chatUrl: CHAT_URL, homeDir: home, chatUrlGraceMs: 50, pollMs: 10 },
+      deps,
+    );
+
+    assert.equal(res.status, 'error');
+    assert.match(res.actionRequired, /in use by PID 4242/);
+    assert.match(res.actionRequired, /Close that Chrome window and retry recover/);
+    assert.doesNotMatch(res.actionRequired, /same account/i);
+    assert.doesNotMatch(res.actionRequired, /Retry recover/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('recover: a chat that Gemini drops fails fast with a not-found error suggesting --account', async () => {
   const home = makeTempDir('gwm-recover-missing-');
   try {

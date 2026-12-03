@@ -51,7 +51,9 @@ node scripts/gemini-web-media.mjs recover \
 3. Upon window exit, `auth login` launches Playwright headless with `channel: 'chrome'` and `ignoreDefaultArgs: ['--use-mock-keychain']` so macOS Keychain cookies persist and match stock Chrome, verifies `inspectAuthState`, and updates `config.json`.
 4. To switch accounts, run `node scripts/gemini-web-media.mjs auth use <account>` or pass `--account <name>` directly to `generate`.
 5. Transient Gemini errors (`Something went wrong`, capability refusals) are retried once by default in a fresh chat; set `--max-attempts 1` to disable or up to `5`. Policy/quota/timeout failures are never retried.
-6. Playwright cannot share a Chrome profile with another running browser. If `~/.gemini-web-media/profiles/<account>/SingletonLock` points at a live PID (for example an open `chrome-mcp` session), the CLI fails immediately with `error` and an `actionRequired` explaining that the profile is in use. Close that Chrome window, or use `backend=chrome-mcp`; do not delete `SingletonLock` or kill a browser that may still be generating.
+6. Playwright cannot share a Chrome profile with another running browser. If `~/.gemini-web-media/profiles/<account>/SingletonLock` points at a live PID, the CLI fails immediately with `error` and an `actionRequired` that describes the holder; it never returns a raw `ProcessSingleton` failure.
+   - Verified as this account's Chrome on a CDP port (for example an open `chrome-mcp` session): the message names the PID and port and offers `backend=chrome-mcp` (set `GEMINI_CHROME_CDP_PORT` when the port is not `9333`), `recover --chat-url <url> --target <target>` for media already generated in a chat, or closing that window and retrying. `auth login` / `auth status` suggest signing in directly in that window instead.
+   - Ordinary Chrome window, or an endpoint that cannot be verified: the message names the PID if known and says to close that window and retry; do not delete `SingletonLock` or kill a browser that may still be generating.
 
 ## State Directory Layout (`${GEMINI_WEB_MEDIA_HOME:-~/.gemini-web-media}`)
 
